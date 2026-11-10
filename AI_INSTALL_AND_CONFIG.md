@@ -1,4 +1,4 @@
-# AI-First Installation, Cluster Join & 4MB CAS Configuration Protocol — `podmesh-meshfs` (v2.3.0)
+# AI-First Installation, Cluster Join & 4MB CAS Configuration Protocol — `podmesh-meshfs` (v2.5.3)
 
 > **Core Directive for Autonomous AI Agents**:
 > `podmesh-meshfs` is a **100% headless, AI-First distributed 4 MB SHA-256 Content-Addressable Storage (CAS) engine**.
@@ -67,11 +67,11 @@ For multi-node replication (e.g., across Proxmox VE or PodMesh nodes over LAN/Wi
 {
   "cluster_name": "meshfs-cluster",
   "self_node_id": "node-a",
-  "self_address": "10.10.10.210:7443",
+  "self_address": "198.51.100.210:7443",
   "shared_token": "REPLACE_WITH_32BYTE_HEX_SECRET",
   "nodes": [
-    { "id": "node-a", "address": "10.10.10.210:7443" },
-    { "id": "node-b", "address": "10.10.10.211:7443" }
+    { "id": "node-a", "address": "198.51.100.210:7443" },
+    { "id": "node-b", "address": "198.51.100.211:7443" }
   ]
 }
 ```
@@ -80,7 +80,7 @@ For multi-node replication (e.g., across Proxmox VE or PodMesh nodes over LAN/Wi
 
 ```ini
 [Unit]
-Description=PodMesh MeshFS 4MB CAS Distributed Storage Daemon (v2.3.0)
+Description=PodMesh MeshFS 4MB CAS Distributed Storage Daemon (v2.5.3)
 After=network-online.target
 Wants=network-online.target
 
@@ -167,7 +167,7 @@ Expected healthy JSON output:
 ### 4.5 Joining a Peer Node Dynamically
 
 ```bash
-meshfs join 10.10.10.210:7443 --token "$MESHFS_CLUSTER_TOKEN"
+meshfs join 198.51.100.210:7443 --token "$MESHFS_CLUSTER_TOKEN"
 ```
 
 ---
@@ -182,7 +182,7 @@ When mounting a shared POSIX directory across hypervisor nodes (such as `/mnt/pv
   --watch-dir /mnt/pve/shared-meshfs \
   --cas-dir /var/lib/meshfs/cas \
   --bind 0.0.0.0:7444 \
-  --peers 10.10.10.211:7444
+  --peers 198.51.100.211:7444
 ```
 
 ---

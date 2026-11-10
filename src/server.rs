@@ -86,6 +86,35 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
         .route("/internal/health", post(raft_health))
         .route("/internal/inode", post(raft_inode))
         .route("/internal/chunk", post(raft_chunk))
+        .route("/internal/nbd_leases", post(raft_nbd_leases))
+        // Quorum-backed NBD lease & epoch bundle endpoints (Lot 2.1)
+        .route("/api/v1/meshfs/nbd/leases", get(nbd_leases_list_handler))
+        .route(
+            "/api/v1/meshfs/nbd/leases/:volume",
+            get(nbd_lease_get_handler),
+        )
+        .route(
+            "/api/v1/meshfs/nbd/leases/acquire",
+            post(nbd_lease_acquire_handler),
+        )
+        .route(
+            "/api/v1/meshfs/nbd/leases/renew",
+            post(nbd_lease_renew_handler),
+        )
+        .route(
+            "/api/v1/meshfs/nbd/leases/fence",
+            post(nbd_lease_fence_handler),
+        )
+        .route(
+            "/api/v1/meshfs/nbd/leases/epoch",
+            post(nbd_lease_epoch_handler),
+        )
+        .route(
+            "/api/v1/meshfs/nbd/bundles/:volume/:name",
+            get(nbd_bundle_download_handler)
+                .post(nbd_bundle_upload_handler)
+                .layer(DefaultBodyLimit::disable()),
+        )
         // Status routes
         .route("/", get(status_handler))
         .route("/status", get(status_handler))
@@ -141,6 +170,23 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
         .route("/api/v1/meshfs/cas/chunk/:hash", get(cas_chunk_handler))
         .route("/api/v1/meshfs/gc", post(gc_handler))
         .route("/api/v1/meshfs/volumes/quota", post(volume_quota_handler))
+        // Sentinel Anti-Ransomware & Fork-on-Alert routes
+        .route(
+            "/api/v1/meshfs/sentinel/status",
+            get(sentinel_status_handler),
+        )
+        .route(
+            "/api/v1/meshfs/sentinel/canaries/seed",
+            post(sentinel_seed_canaries_handler),
+        )
+        .route(
+            "/api/v1/meshfs/sentinel/quarantine/merge",
+            post(sentinel_merge_quarantine_handler),
+        )
+        .route(
+            "/api/v1/meshfs/sentinel/quarantine/discard",
+            post(sentinel_discard_quarantine_handler),
+        )
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .layer(cors)
@@ -499,8 +545,112 @@ async fn download_file_handler(
     )
         .into_response()
 }
+pub fn extract_verified_principal_context_with_secret(
+    headers: &HeaderMap,
+    secret: Option<&str>,
+    now_secs: i64,
+) -> Result<crate::sentinel::PrincipalContext, (StatusCode, &'static str)> {
+    // Note: Any client-supplied `x-meshfs-volume-class` header is explicitly ignored;
+    // VolumeClass is strictly a server-side volume configuration property.
+    let has_principal_headers = headers.contains_key("x-meshfs-principal-id")
+        || headers.contains_key("x-podmesh-principal-id")
+        || headers.contains_key("x-meshfs-device-id")
+        || headers.contains_key("x-podmesh-device-id")
+        || headers.contains_key("x-meshfs-session-id")
+        || headers.contains_key("x-meshfs-source-ip")
+        || headers.contains_key("x-meshfs-copy-source-inode")
+        || headers.contains_key("x-amz-copy-source")
+        || headers.contains_key("x-meshfs-context-hmac")
+        || headers.contains_key("x-meshfs-context-ts");
+
+    if !has_principal_headers {
+        return Ok(crate::sentinel::PrincipalContext::local_fuse());
+    }
+
+    let sig_hex = headers
+        .get("x-meshfs-context-hmac")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "unsigned principal header rejected: missing X-MeshFS-Context-Hmac",
+        ))?;
+
+    let ts_str = headers
+        .get("x-meshfs-context-ts")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "unsigned principal header rejected: missing X-MeshFS-Context-Ts",
+        ))?;
+
+    let timestamp_secs: i64 = ts_str.parse().map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            "invalid X-MeshFS-Context-Ts timestamp",
+        )
+    })?;
+
+    let hmac_secret = secret
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "fail-closed: MESHFS_INTERNAL_HMAC_KEY is not configured",
+        ))?;
+
+    let hdr_str = |name: &str, fallback: &str| -> String {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let copy_source_inode = headers
+        .get("x-meshfs-copy-source-inode")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_start_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let ctx = crate::sentinel::PrincipalContext {
+        principal_id: hdr_str("x-meshfs-principal-id", "local-fuse"),
+        device_id: hdr_str("x-meshfs-device-id", "local-host"),
+        session_id: hdr_str("x-meshfs-session-id", "http-session"),
+        source_ip: hdr_str("x-meshfs-source-ip", "127.0.0.1"),
+        copy_source_inode,
+    };
+
+    if !crate::sentinel::verify_principal_context_hmac(
+        &ctx,
+        timestamp_secs,
+        sig_hex,
+        hmac_secret,
+        now_secs,
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "invalid or expired X-MeshFS-Context-Hmac signature",
+        ));
+    }
+
+    Ok(ctx)
+}
+
+fn extract_verified_principal_context(
+    headers: &HeaderMap,
+) -> Result<crate::sentinel::PrincipalContext, (StatusCode, &'static str)> {
+    let secret = std::env::var("MESHFS_INTERNAL_HMAC_KEY").ok();
+    let now_secs = chrono::Utc::now().timestamp();
+    extract_verified_principal_context_with_secret(headers, secret.as_deref(), now_secs)
+}
+
 async fn stream_upload_handler(
     State(engine): State<MeshFSEngine>,
+    headers: HeaderMap,
     Query(query): Query<DownloadQuery>,
     body: Body,
 ) -> Response {
@@ -508,9 +658,18 @@ async fn stream_upload_handler(
     if query.path.trim().is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let principal = match extract_verified_principal_context(&headers) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({"ok": false, "error": msg}))).into_response()
+        }
+    };
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = tokio_util::io::StreamReader::new(stream);
-    match engine.put_stream(&query.volume, &query.path, reader).await {
+    match engine
+        .put_stream_with_principal(&query.volume, &query.path, reader, &principal)
+        .await
+    {
         Ok(inode) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"ok":true,"file":inode})),
@@ -522,6 +681,7 @@ async fn stream_upload_handler(
 
 async fn upload_file_handler(
     State(engine): State<MeshFSEngine>,
+    headers: HeaderMap,
     Json(req): Json<UploadRequest>,
 ) -> Response {
     if req.path.trim().is_empty() {
@@ -551,21 +711,22 @@ async fn upload_file_handler(
         )
             .into_response();
     }
-    match engine.put_file(&req.volume, &req.path, &decoded).await {
+    let principal = match extract_verified_principal_context(&headers) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({"ok": false, "error": msg}))).into_response()
+        }
+    };
+    match engine
+        .put_file_with_principal(&req.volume, &req.path, &decoded, &principal)
+        .await
+    {
         Ok(meta) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "ok": true, "file": meta })),
         )
             .into_response(),
-        Err(e) => (
-            if e.to_string().contains("live file requires precondition") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            },
-            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => unavailable(e),
     }
 }
 
@@ -590,18 +751,132 @@ fn hex_or_base64_decode(input: &str) -> Result<Vec<u8>, String> {
 }
 
 fn unavailable(e: impl std::fmt::Display) -> Response {
+    let msg = e.to_string();
     (
-        if e.to_string().contains("live compare conflict")
-            || e.to_string().contains("live file requires precondition")
-            || e.to_string().contains("live replay epoch expired")
+        if msg.contains("live compare conflict")
+            || msg.contains("live file requires precondition")
+            || msg.contains("live replay epoch expired")
         {
             StatusCode::CONFLICT
+        } else if msg.contains("ENOSPC") || msg.contains("QuotaExceeded") {
+            StatusCode::INSUFFICIENT_STORAGE
+        } else if msg.contains("approval_token") || msg.contains("WORM pre-alert") {
+            StatusCode::FORBIDDEN
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
-        Json(serde_json::json!({"ok":false,"error":e.to_string()})),
+        Json(serde_json::json!({"ok":false,"error":msg})),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SentinelStatusQuery {
+    #[serde(default = "default_volume")]
+    volume: String,
+}
+
+async fn sentinel_status_handler(
+    State(engine): State<MeshFSEngine>,
+    Query(q): Query<SentinelStatusQuery>,
+) -> impl IntoResponse {
+    let vol = if q.volume.trim().is_empty() {
+        "default"
+    } else {
+        q.volume.trim()
+    };
+    Json(engine.sentinel_status(vol).await)
+}
+
+#[derive(Debug, Deserialize)]
+struct SeedCanariesRequest {
+    #[serde(default = "default_volume")]
+    volume: String,
+    #[serde(default)]
+    dir: String,
+}
+
+async fn sentinel_seed_canaries_handler(
+    State(engine): State<MeshFSEngine>,
+    Json(req): Json<SeedCanariesRequest>,
+) -> Response {
+    let vol = if req.volume.trim().is_empty() {
+        "default"
+    } else {
+        req.volume.trim()
+    };
+    match engine.seed_canaries(vol, req.dir.trim()).await {
+        Ok(seeded) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "ok": true,
+                "volume": vol,
+                "dir": req.dir.trim(),
+                "seeded_canaries": seeded,
+            })),
+        )
+            .into_response(),
+        Err(e) => unavailable(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QuarantineActionRequest {
+    #[serde(default = "default_volume")]
+    volume: String,
+    #[serde(default)]
+    approval_token: Option<String>,
+}
+
+async fn sentinel_merge_quarantine_handler(
+    State(engine): State<MeshFSEngine>,
+    Json(req): Json<QuarantineActionRequest>,
+) -> Response {
+    let vol = if req.volume.trim().is_empty() {
+        "default"
+    } else {
+        req.volume.trim()
+    };
+    match engine
+        .merge_quarantine_authorized(vol, req.approval_token.as_deref())
+        .await
+    {
+        Ok(merged) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "action": "quarantine.merge",
+                "volume": vol,
+                "merged_files": merged,
+            })),
+        )
+            .into_response(),
+        Err(e) => unavailable(e),
+    }
+}
+
+async fn sentinel_discard_quarantine_handler(
+    State(engine): State<MeshFSEngine>,
+    Json(req): Json<QuarantineActionRequest>,
+) -> Response {
+    let vol = if req.volume.trim().is_empty() {
+        "default"
+    } else {
+        req.volume.trim()
+    };
+    match engine.discard_quarantine(vol).await {
+        Ok(discarded) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "action": "quarantine.discard",
+                "volume": vol,
+                "discarded_files": discarded,
+            })),
+        )
+            .into_response(),
+        Err(e) => unavailable(e),
+    }
 }
 fn internal_cluster(
     engine: &MeshFSEngine,
@@ -762,5 +1037,423 @@ async fn live_mutation_handler(
         Ok(v) => Json(v).into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND.into_response(),
         Err(e) => unavailable(e),
+    }
+}
+
+async fn raft_nbd_leases(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    Json(_): Json<()>,
+) -> Response {
+    let c = match internal_cluster(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    Json(c.local_nbd_leases().await).into_response()
+}
+
+fn require_cluster_bearer(
+    engine: &MeshFSEngine,
+    headers: &HeaderMap,
+) -> Result<std::sync::Arc<crate::cluster::Cluster>, Response> {
+    match engine.cluster.get() {
+        Some(c) if c.authorized_bearer(headers) => Ok(c.clone()),
+        Some(_) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "unauthorized_cluster_token"})),
+        )
+            .into_response()),
+        None => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"ok": false, "error": "cluster_not_configured"})),
+        )
+            .into_response()),
+    }
+}
+
+fn map_nbd_quorum_err(e: std::io::Error) -> Response {
+    let msg = e.to_string();
+    let code = if msg.contains("nbd_lease_held_active")
+        || msg.contains("stale_or_fenced_nbd_lease")
+        || msg.contains("epoch_seq_regression")
+        || msg.contains("nbd_lease_not_found")
+    {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(serde_json::json!({"ok": false, "error": msg}))).into_response()
+}
+
+async fn nbd_leases_list_handler(State(e): State<MeshFSEngine>, h: HeaderMap) -> Response {
+    let c = match require_cluster_bearer(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match c.nbd_leases().await {
+        Ok(leases) => Json(serde_json::json!({
+            "ok": true,
+            "now_ms": crate::nbd::now_ms(),
+            "leases": leases,
+        }))
+        .into_response(),
+        Err(err) => map_nbd_quorum_err(err),
+    }
+}
+
+async fn nbd_lease_get_handler(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    axum::extract::Path(volume): axum::extract::Path<String>,
+) -> Response {
+    let c = match require_cluster_bearer(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match c.nbd_leases().await {
+        Ok(leases) => match leases.get(&volume) {
+            Some(l) => Json(serde_json::json!({
+                "ok": true,
+                "now_ms": crate::nbd::now_ms(),
+                "lease": l,
+            }))
+            .into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"ok": false, "error": "nbd_lease_not_found"})),
+            )
+                .into_response(),
+        },
+        Err(err) => map_nbd_quorum_err(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NbdAcquireReq {
+    volume: String,
+    holder_id: String,
+    #[serde(default = "default_nbd_ttl")]
+    ttl_ms: u64,
+    #[serde(default)]
+    force: bool,
+}
+
+fn default_nbd_ttl() -> u64 {
+    6_000
+}
+
+async fn nbd_lease_acquire_handler(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    Json(req): Json<NbdAcquireReq>,
+) -> Response {
+    let c = match require_cluster_bearer(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match c
+        .write(crate::cluster::Action::NbdLeaseAcquire {
+            volume: req.volume,
+            holder_id: req.holder_id,
+            ttl_ms: req.ttl_ms,
+            now_ms: crate::nbd::now_ms(),
+            force: req.force,
+        })
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => map_nbd_quorum_err(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NbdRenewReq {
+    volume: String,
+    holder_id: String,
+    fencing_epoch: u64,
+    #[serde(default = "default_nbd_ttl")]
+    ttl_ms: u64,
+}
+
+async fn nbd_lease_renew_handler(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    Json(req): Json<NbdRenewReq>,
+) -> Response {
+    let c = match require_cluster_bearer(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match c
+        .write(crate::cluster::Action::NbdLeaseRenew {
+            volume: req.volume,
+            holder_id: req.holder_id,
+            fencing_epoch: req.fencing_epoch,
+            ttl_ms: req.ttl_ms,
+            now_ms: crate::nbd::now_ms(),
+        })
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => map_nbd_quorum_err(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NbdFenceReq {
+    volume: String,
+    #[serde(default)]
+    min_epoch: u64,
+}
+
+async fn nbd_lease_fence_handler(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    Json(req): Json<NbdFenceReq>,
+) -> Response {
+    let c = match require_cluster_bearer(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match c
+        .write(crate::cluster::Action::NbdLeaseFence {
+            volume: req.volume,
+            min_epoch: req.min_epoch,
+        })
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => map_nbd_quorum_err(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NbdEpochCommitReq {
+    volume: String,
+    holder_id: String,
+    fencing_epoch: u64,
+    epoch_seq: u64,
+    bundle_blake3: String,
+    #[serde(default)]
+    firmware_blake3: String,
+}
+
+async fn nbd_lease_epoch_handler(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    Json(req): Json<NbdEpochCommitReq>,
+) -> Response {
+    let c = match require_cluster_bearer(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match c
+        .write(crate::cluster::Action::NbdEpochCommit {
+            volume: req.volume,
+            holder_id: req.holder_id,
+            fencing_epoch: req.fencing_epoch,
+            epoch_seq: req.epoch_seq,
+            bundle_blake3: req.bundle_blake3,
+            firmware_blake3: req.firmware_blake3,
+        })
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => map_nbd_quorum_err(err),
+    }
+}
+
+fn sanitize_bundle_seg(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+        })
+        && !s.contains("..")
+}
+
+async fn nbd_bundle_upload_handler(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    axum::extract::Path((volume, name)): axum::extract::Path<(String, String)>,
+    body: Body,
+) -> Response {
+    if let Err(r) = require_cluster_bearer(&e, &h) {
+        return r;
+    }
+    if !sanitize_bundle_seg(&volume) || !sanitize_bundle_seg(&name) {
+        return (StatusCode::BAD_REQUEST, "invalid volume or bundle name").into_response();
+    }
+    let dir = e.data_dir.join("nbd_bundles").join(&volume);
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        return unavailable(err);
+    }
+    let tmp_path = dir.join(format!(".{}.tmp.{}", name, crate::nbd::now_ms()));
+    let final_path = dir.join(&name);
+
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let mut file = match tokio::fs::File::create(&tmp_path).await {
+        Ok(f) => f,
+        Err(err) => return unavailable(err),
+    };
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+            }
+        };
+        hasher.update(&bytes);
+        total += bytes.len() as u64;
+        if let Err(err) = file.write_all(&bytes).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return unavailable(err);
+        }
+    }
+    if let Err(err) = file.sync_data().await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return unavailable(err);
+    }
+    drop(file);
+    let digest = hasher.finalize().to_hex().to_string();
+    if let Some(expected) = h.get("x-podmesh-blake3").and_then(|v| v.to_str().ok()) {
+        if expected != digest {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "bundle_blake3_mismatch",
+                    "expected": expected,
+                    "actual": digest,
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return unavailable(err);
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "volume": volume,
+        "name": name,
+        "path": final_path.to_string_lossy(),
+        "size_bytes": total,
+        "blake3": digest,
+    }))
+    .into_response()
+}
+
+async fn nbd_bundle_download_handler(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    axum::extract::Path((volume, name)): axum::extract::Path<(String, String)>,
+) -> Response {
+    if let Err(r) = require_cluster_bearer(&e, &h) {
+        return r;
+    }
+    if !sanitize_bundle_seg(&volume) || !sanitize_bundle_seg(&name) {
+        return (StatusCode::BAD_REQUEST, "invalid volume or bundle name").into_response();
+    }
+    let path = e.data_dir.join("nbd_bundles").join(&volume).join(&name);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        body,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sentinel::{sign_principal_context_hmac, PrincipalContext, VolumeClass};
+
+    #[test]
+    fn unsigned_or_forged_principal_headers_are_rejected_with_403_forbidden() {
+        let secret = "meshfs-v252-internal-secret";
+        let now = 1_793_825_100_i64;
+
+        // 1. Unsigned request carrying X-MeshFS-Principal-Id MUST be rejected with 403 Forbidden
+        let mut unsigned_hdrs = HeaderMap::new();
+        unsigned_hdrs.insert("x-meshfs-principal-id", "alice-clean".parse().unwrap());
+        let res_unsigned =
+            extract_verified_principal_context_with_secret(&unsigned_hdrs, Some(secret), now);
+        assert_eq!(res_unsigned.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // 2. Properly signed request with X-MeshFS-Context-Hmac + X-MeshFS-Context-Ts succeeds
+        let attacker_ctx = PrincipalContext {
+            principal_id: "attacker-01".to_string(),
+            device_id: "compromised-ws-09".to_string(),
+            session_id: "s3-session-9".to_string(),
+            source_ip: "198.51.100.99".to_string(),
+            copy_source_inode: None,
+        };
+        let sig = sign_principal_context_hmac(&attacker_ctx, now, secret).unwrap();
+        let mut signed_hdrs = HeaderMap::new();
+        signed_hdrs.insert("x-meshfs-principal-id", "attacker-01".parse().unwrap());
+        signed_hdrs.insert("x-meshfs-device-id", "compromised-ws-09".parse().unwrap());
+        signed_hdrs.insert("x-meshfs-session-id", "s3-session-9".parse().unwrap());
+        signed_hdrs.insert("x-meshfs-source-ip", "198.51.100.99".parse().unwrap());
+        signed_hdrs.insert("x-meshfs-context-ts", now.to_string().parse().unwrap());
+        signed_hdrs.insert("x-meshfs-context-hmac", sig.parse().unwrap());
+
+        let verified =
+            extract_verified_principal_context_with_secret(&signed_hdrs, Some(secret), now + 2)
+                .unwrap();
+        assert_eq!(verified, attacker_ctx);
+
+        // 3. Tampering with X-MeshFS-Principal-Id to frame "alice-clean" fails with 403 Forbidden
+        signed_hdrs.insert("x-meshfs-principal-id", "alice-clean".parse().unwrap());
+        let res_tampered =
+            extract_verified_principal_context_with_secret(&signed_hdrs, Some(secret), now + 2);
+        assert_eq!(res_tampered.unwrap_err().0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn client_volume_class_header_is_ignored_while_server_side_block_image_works() {
+        let dir = std::env::temp_dir().join(format!("meshfs-srv-v252-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = MeshFSEngine::new(&dir, "test", 0).await.unwrap();
+
+        // Seed a PDF on canonical "default" (VolumeClass::General)
+        let pdf = b"%PDF-1.7\nClean corporate financial statement\n".repeat(400);
+        engine.put_file("default", "/doc.pdf", &pdf).await.unwrap();
+
+        // Even if a client sends X-MeshFS-Volume-Class: block-image, VolumeClass remains General
+        // on the server and high-entropy overwrite of /doc.pdf is quarantined!
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-meshfs-volume-class", "block-image".parse().unwrap());
+        let p = extract_verified_principal_context_with_secret(&hdrs, None, 0).unwrap();
+        assert_eq!(engine.sentinel.get_volume_class("default"), VolumeClass::General);
+
+        let mut cipher = vec![0u8; 65_536];
+        blake3::Hasher::new()
+            .update(b"ransom-cipher")
+            .finalize_xof()
+            .fill(&mut cipher);
+        engine
+            .put_file_with_principal("default", "/doc.pdf", &cipher, &p)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.sentinel_status("default").await["quarantine_active"],
+            true
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

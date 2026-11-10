@@ -3,7 +3,9 @@
 //! and 100% Proxmox VE Plugin compatibility.
 
 use clap::Parser;
-use meshfs::cli::{Cli, Commands, QuotaSubcommand, VolumeSubcommand};
+use meshfs::cli::{
+    Cli, Commands, NbdSubcommand, QuotaSubcommand, SentinelSubcommand, VolumeSubcommand,
+};
 use meshfs::control::{query_control_socket, start_control_socket, ControlRequest};
 use meshfs::docker_plugin::start_docker_volume_plugin;
 use meshfs::engine::MeshFSEngine;
@@ -48,7 +50,7 @@ async fn main() -> ExitCode {
                 data_dir = %d.data_dir.display(),
                 socket = %d.socket.display(),
                 port = d.port,
-                "Démarrage du démon MeshFS Pure Rust v2.4.1"
+                concat!("Démarrage du démon MeshFS Pure Rust v", env!("CARGO_PKG_VERSION"))
             );
 
             let engine = match MeshFSEngine::new(&d.data_dir, &d.cluster, d.port).await {
@@ -517,6 +519,576 @@ async fn main() -> ExitCode {
                 } else {
                     eprintln!("Socket Unix introuvable (/var/lib/meshfs/meshfs.sock)");
                     return ExitCode::FAILURE;
+                }
+            }
+        },
+
+        Commands::Sentinel(s) => {
+            let client = reqwest::Client::new();
+            match s.action {
+                SentinelSubcommand::Status { volume, remote } => {
+                    let url = format!(
+                        "{}/api/v1/meshfs/sentinel/status?volume={}",
+                        remote.trim_end_matches('/'),
+                        urlencoding(&volume)
+                    );
+                    match client.get(&url).send().await {
+                        Ok(resp) => match resp.text().await {
+                            Ok(body) => {
+                                println!("{}", body);
+                                return ExitCode::SUCCESS;
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to read Sentinel status response: {}", e);
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("Sentinel status request failed: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                SentinelSubcommand::SeedCanaries {
+                    volume,
+                    dir,
+                    remote,
+                } => {
+                    let url = format!(
+                        "{}/api/v1/meshfs/sentinel/canaries/seed",
+                        remote.trim_end_matches('/')
+                    );
+                    match client
+                        .post(&url)
+                        .json(&serde_json::json!({ "volume": volume, "dir": dir }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => match resp.text().await {
+                            Ok(body) => {
+                                println!("{}", body);
+                                return ExitCode::SUCCESS;
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to read seed-canaries response: {}", e);
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("Sentinel seed-canaries request failed: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                SentinelSubcommand::MergeQuarantine { volume, remote } => {
+                    let url = format!(
+                        "{}/api/v1/meshfs/sentinel/quarantine/merge",
+                        remote.trim_end_matches('/')
+                    );
+                    match client
+                        .post(&url)
+                        .json(&serde_json::json!({ "volume": volume }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => match resp.text().await {
+                            Ok(body) => {
+                                println!("{}", body);
+                                return ExitCode::SUCCESS;
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to read merge-quarantine response: {}", e);
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("Sentinel merge-quarantine request failed: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                SentinelSubcommand::DiscardQuarantine { volume, remote } => {
+                    let url = format!(
+                        "{}/api/v1/meshfs/sentinel/quarantine/discard",
+                        remote.trim_end_matches('/')
+                    );
+                    match client
+                        .post(&url)
+                        .json(&serde_json::json!({ "volume": volume }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => match resp.text().await {
+                            Ok(body) => {
+                                println!("{}", body);
+                                return ExitCode::SUCCESS;
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to read discard-quarantine response: {}", e);
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("Sentinel discard-quarantine request failed: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+        }
+
+        Commands::Nbd(nbd_cmd) => match nbd_cmd.action {
+            NbdSubcommand::Create {
+                volume,
+                size_bytes,
+                holder,
+                epoch,
+                lease_ttl_ms,
+                base_chunks,
+                data_dir,
+            } => {
+                let chunks = base_chunks.map(|s| {
+                    s.split(',')
+                        .map(|c| c.trim().to_string())
+                        .collect::<Vec<_>>()
+                });
+                match meshfs::nbd::NbdVolume::create(
+                    &data_dir,
+                    &volume,
+                    size_bytes,
+                    &holder,
+                    epoch,
+                    lease_ttl_ms,
+                    chunks,
+                ) {
+                    Ok(v) => match v.status() {
+                        Ok(st) => {
+                            println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(e) => {
+                            eprintln!("NBD status error: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("NBD create error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::Serve {
+                volume,
+                socket,
+                data_dir,
+                cluster_url,
+                holder_id,
+                lease_ttl_ms,
+                force_acquire,
+                qmp_sock,
+            } => {
+                let opts = meshfs::nbd::NbdServeOptions {
+                    cluster_url,
+                    holder_id,
+                    lease_ttl_ms,
+                    force_acquire,
+                    qmp_fence_sock: qmp_sock,
+                };
+                if let Err(e) =
+                    meshfs::nbd::serve_nbd_unix_with_options(&data_dir, &volume, &socket, opts)
+                        .await
+                {
+                    eprintln!("meshfs-nbd terminated: {}", e);
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::SUCCESS;
+            }
+            NbdSubcommand::Status { volume, data_dir } => {
+                let vol_dir = meshfs::nbd::NbdVolume::volume_dir(&data_dir, &volume);
+                if vol_dir.join("control.sock").exists() {
+                    if let Ok(live) = meshfs::nbd::query_nbd_control(
+                        &vol_dir,
+                        &meshfs::nbd::NbdControlCmd::Status,
+                    )
+                    .await
+                    {
+                        println!("{}", serde_json::to_string_pretty(&live).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                }
+                match meshfs::nbd::NbdVolume::open(&data_dir, &volume).and_then(|v| v.status()) {
+                    Ok(st) => {
+                        println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("NBD status error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::LeaseSet {
+                volume,
+                holder,
+                epoch,
+                lease_ttl_ms,
+                fenced,
+                data_dir,
+            } => {
+                let vol_dir = meshfs::nbd::NbdVolume::volume_dir(&data_dir, &volume);
+                let lease = meshfs::nbd::NbdLease {
+                    fencing_epoch: epoch,
+                    holder_id: holder,
+                    expires_at_ms: if lease_ttl_ms == 0 {
+                        0
+                    } else {
+                        meshfs::nbd::now_ms().saturating_add(lease_ttl_ms)
+                    },
+                    fenced,
+                };
+                match meshfs::nbd::NbdVolume::write_lease_atomic(&vol_dir, &lease) {
+                    Ok(()) => {
+                        println!("{}", serde_json::to_string_pretty(&lease).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("NBD lease-set error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::Fence { volume, data_dir } => {
+                let vol_dir = meshfs::nbd::NbdVolume::volume_dir(&data_dir, &volume);
+                match meshfs::nbd::NbdVolume::read_lease(&vol_dir).and_then(|mut l| {
+                    l.fenced = true;
+                    meshfs::nbd::NbdVolume::write_lease_atomic(&vol_dir, &l)?;
+                    Ok(l)
+                }) {
+                    Ok(l) => {
+                        println!("{}", serde_json::to_string_pretty(&l).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("NBD fence error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::SnapshotEpoch {
+                volume,
+                bundle_out,
+                data_dir,
+            } => {
+                let vol_dir = meshfs::nbd::NbdVolume::volume_dir(&data_dir, &volume);
+                let bundle_str = bundle_out.as_ref().map(|p| p.to_string_lossy().to_string());
+                if vol_dir.join("control.sock").exists() {
+                    if let Ok(live) = meshfs::nbd::query_nbd_control(
+                        &vol_dir,
+                        &meshfs::nbd::NbdControlCmd::SnapshotEpoch {
+                            bundle_out: bundle_str,
+                        },
+                    )
+                    .await
+                    {
+                        println!("{}", serde_json::to_string_pretty(&live).unwrap());
+                        return if live.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        };
+                    }
+                }
+                match meshfs::nbd::NbdVolume::open(&data_dir, &volume)
+                    .and_then(|mut v| v.snapshot_epoch(bundle_out.as_deref()))
+                {
+                    Ok(r) => {
+                        println!("{}", serde_json::to_string_pretty(&r).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("NBD snapshot-epoch error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::ImportEpoch {
+                volume,
+                bundle,
+                data_dir,
+            } => match meshfs::nbd::NbdVolume::import_epoch_bundle(&data_dir, &volume, &bundle) {
+                Ok(hdr) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "volume": hdr.volume,
+                            "base_epoch_seq": hdr.base_epoch_seq,
+                            "target_epoch_seq": hdr.target_epoch_seq,
+                            "entries_applied": hdr.entries.len(),
+                        }))
+                        .unwrap()
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("NBD import-epoch error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+            NbdSubcommand::ExportSeed {
+                volume,
+                bundle_out,
+                data_dir,
+            } => match meshfs::nbd::NbdVolume::open(&data_dir, &volume)
+                .and_then(|v| v.export_seed_bundle(&bundle_out))
+            {
+                Ok(target_seq) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "volume": volume,
+                            "target_epoch_seq": target_seq,
+                            "bundle": bundle_out.to_string_lossy(),
+                        }))
+                        .unwrap()
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("NBD export-seed error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+            NbdSubcommand::ImportRaw {
+                volume,
+                raw_file,
+                holder,
+                epoch,
+                data_dir,
+            } => {
+                let store = match meshfs::chunk::ChunkStore::new(&data_dir) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ChunkStore init error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let mut f = match fs::File::open(&raw_file) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("Cannot open raw image: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let raw_len = match f.metadata() {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        eprintln!("Cannot stat raw image: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let aligned_size = ((raw_len + meshfs::nbd::SUBCHUNK_SIZE - 1)
+                    / meshfs::nbd::SUBCHUNK_SIZE)
+                    * meshfs::nbd::SUBCHUNK_SIZE;
+                let mut chunks = Vec::new();
+                let mut buf = vec![0u8; meshfs::chunk::CHUNK_SIZE];
+                loop {
+                    use std::io::Read;
+                    let mut filled = 0usize;
+                    while filled < buf.len() {
+                        match f.read(&mut buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(e) => {
+                                eprintln!("Read error: {}", e);
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    if filled == 0 {
+                        break;
+                    }
+                    let slice = &buf[..filled];
+                    if slice.iter().all(|&b| b == 0) {
+                        chunks.push(String::new());
+                    } else {
+                        match store.write_chunk(slice) {
+                            Ok(cid) => chunks.push(cid),
+                            Err(e) => {
+                                eprintln!("Chunk write error: {}", e);
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                }
+                match meshfs::nbd::NbdVolume::create(
+                    &data_dir,
+                    &volume,
+                    aligned_size,
+                    &holder,
+                    epoch,
+                    0,
+                    Some(chunks),
+                ) {
+                    Ok(v) => match v.status() {
+                        Ok(st) => {
+                            println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(e) => {
+                            eprintln!("Status error: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("NBD volume create error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::QuorumStatus {
+                volume,
+                cluster_url,
+            } => {
+                let token = match std::env::var("MESHFS_CLUSTER_TOKEN") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        eprintln!("MESHFS_CLUSTER_TOKEN is required");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match meshfs::nbd::quorum_get_lease(&cluster_url, &token, &volume).await {
+                    Ok(v) => {
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("quorum-status error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::QuorumAcquire {
+                volume,
+                holder,
+                lease_ttl_ms,
+                force,
+                cluster_url,
+                data_dir,
+            } => {
+                let token = match std::env::var("MESHFS_CLUSTER_TOKEN") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        eprintln!("MESHFS_CLUSTER_TOKEN is required");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let vol_dir = meshfs::nbd::NbdVolume::volume_dir(&data_dir, &volume);
+                let vdir_opt = vol_dir.exists().then_some(vol_dir.as_path());
+                match meshfs::nbd::quorum_acquire_lease(
+                    &cluster_url,
+                    &token,
+                    &volume,
+                    &holder,
+                    lease_ttl_ms,
+                    force,
+                    vdir_opt,
+                )
+                .await
+                {
+                    Ok(ql) => {
+                        println!("{}", serde_json::to_string_pretty(&ql).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("quorum-acquire error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::PushEpoch {
+                volume,
+                holder,
+                epoch,
+                firmware_file,
+                cluster_url,
+                peer_urls,
+                data_dir,
+            } => {
+                let token = match std::env::var("MESHFS_CLUSTER_TOKEN") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        eprintln!("MESHFS_CLUSTER_TOKEN is required");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let peers: Vec<String> = peer_urls
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                match meshfs::nbd::push_epoch_and_commit(
+                    &data_dir,
+                    &volume,
+                    &holder,
+                    epoch,
+                    firmware_file.as_deref(),
+                    &cluster_url,
+                    &peers,
+                    &token,
+                )
+                .await
+                {
+                    Ok(v) => {
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("push-epoch error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            NbdSubcommand::PullEpoch {
+                volume,
+                epoch_seq,
+                expected_blake3,
+                firmware_out,
+                peer_urls,
+                data_dir,
+            } => {
+                let token = match std::env::var("MESHFS_CLUSTER_TOKEN") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        eprintln!("MESHFS_CLUSTER_TOKEN is required");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let peers: Vec<String> = peer_urls
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                match meshfs::nbd::pull_and_import_epoch(
+                    &data_dir,
+                    &volume,
+                    epoch_seq,
+                    expected_blake3.as_deref(),
+                    firmware_out.as_deref(),
+                    &peers,
+                    &token,
+                )
+                .await
+                {
+                    Ok(v) => {
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("pull-epoch error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
         },

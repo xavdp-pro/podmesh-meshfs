@@ -34,6 +34,21 @@ pub const MAX_INLINE_BYTES: usize = 16 * 1024 * 1024;
 const REPLAY_EPOCH_ADMISSIONS: u64 = 256;
 // Up to 1 TiB of distinct canonical chunks may await a file manifest.
 const RECENT_STAGED_BLOBS: usize = 262_144;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NbdQuorumLease {
+    pub volume: String,
+    pub holder_id: String,
+    pub fencing_epoch: u64,
+    pub ttl_ms: u64,
+    pub granted_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub fenced: bool,
+    pub committed_epoch_seq: u64,
+    pub last_bundle_blake3: String,
+    #[serde(default)]
+    pub firmware_blake3: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     /// A replicated read, outside replay admission and deduplication.
@@ -69,6 +84,37 @@ pub enum Action {
     DeleteSnapshot {
         volume: String,
         name: String,
+    },
+    /// Quorum-linearized single-writer NBD lease acquisition / takeover (Lot 2.1).
+    NbdLeaseAcquire {
+        volume: String,
+        holder_id: String,
+        ttl_ms: u64,
+        now_ms: u64,
+        force: bool,
+    },
+    /// Fast 1-RTT quorum heartbeat renewal bound to `(holder_id, fencing_epoch)` (outside replay churn).
+    NbdLeaseRenew {
+        volume: String,
+        holder_id: String,
+        fencing_epoch: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    },
+    /// Quorum fence that revokes the active writer and optionally bumps minimum `fencing_epoch`.
+    NbdLeaseFence {
+        volume: String,
+        min_epoch: u64,
+    },
+    /// Quorum commit of a replicated `.nbdepoch` + firmware recovery checkpoint.
+    NbdEpochCommit {
+        volume: String,
+        holder_id: String,
+        fencing_epoch: u64,
+        epoch_seq: u64,
+        bundle_blake3: String,
+        #[serde(default)]
+        firmware_blake3: String,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -665,6 +711,8 @@ struct MachineData {
     seen_epochs: BTreeMap<String, u64>,
     #[serde(default)]
     live_op_epochs: BTreeMap<String, u64>,
+    #[serde(default)]
+    nbd_leases: BTreeMap<String, NbdQuorumLease>,
 }
 pub struct Machine {
     db: Db,
@@ -748,6 +796,11 @@ impl Machine {
         if matches!(&c.action, Action::ReplayEpoch) {
             return Ok(json!({"epoch":s.replay_epoch}));
         }
+        // Quorum-fenced NBD lease renewals are bounded strictly by `(holder_id, fencing_epoch)`
+        // and execute in 1 RTT without rotating `replay_epoch` or bloating `seen` on 24/7 heartbeats.
+        if matches!(&c.action, Action::NbdLeaseRenew { .. }) {
+            return self.execute_action(s, c);
+        }
         // Fence before either command-ID or live-operation deduplication. A
         // forgotten operation can never acquire authority in a newer epoch.
         if (c.epoch != s.replay_epoch && c.epoch.checked_add(1) != Some(s.replay_epoch))
@@ -813,7 +866,10 @@ impl Machine {
     }
     fn execute_action(&self, s: &mut MachineData, c: &Command) -> SResult<Value> {
         let digest = blake3_digest(&serde_json::to_vec(&c.action).map_err(se)?);
-        if !matches!(&c.action, Action::StageChunk { .. }) {
+        if !matches!(
+            &c.action,
+            Action::StageChunk { .. } | Action::NbdLeaseRenew { .. }
+        ) {
             if let Some((previous, result)) = s.seen.get(&c.id) {
                 return Ok(if previous == &digest {
                     result.clone()
@@ -1002,6 +1058,147 @@ impl Machine {
                     .retain(|v| !(v.volume == *volume && (v.name == *name || v.id == *name)));
                 json!(len != s.snapshots.len())
             }
+            Action::NbdLeaseAcquire {
+                volume,
+                holder_id,
+                ttl_ms,
+                now_ms,
+                force,
+            } => {
+                let effective_ttl = (*ttl_ms).max(1_000);
+                let expires = now_ms.saturating_add(effective_ttl);
+                match s.nbd_leases.get_mut(volume) {
+                    None => {
+                        let lease = NbdQuorumLease {
+                            volume: volume.clone(),
+                            holder_id: holder_id.clone(),
+                            fencing_epoch: 1,
+                            ttl_ms: effective_ttl,
+                            granted_at_ms: *now_ms,
+                            expires_at_ms: expires,
+                            fenced: false,
+                            committed_epoch_seq: 0,
+                            last_bundle_blake3: String::new(),
+                            firmware_blake3: String::new(),
+                        };
+                        let val = json!({"ok": true, "lease": &lease});
+                        s.nbd_leases.insert(volume.clone(), lease);
+                        val
+                    }
+                    Some(existing) => {
+                        if existing.holder_id == *holder_id && !existing.fenced {
+                            existing.ttl_ms = effective_ttl;
+                            existing.granted_at_ms = *now_ms;
+                            existing.expires_at_ms = expires;
+                            json!({"ok": true, "lease": existing})
+                        } else if *force || existing.fenced || *now_ms > existing.expires_at_ms {
+                            existing.fencing_epoch = existing.fencing_epoch.saturating_add(1);
+                            existing.holder_id = holder_id.clone();
+                            existing.ttl_ms = effective_ttl;
+                            existing.granted_at_ms = *now_ms;
+                            existing.expires_at_ms = expires;
+                            existing.fenced = false;
+                            json!({"ok": true, "lease": existing})
+                        } else {
+                            json!({
+                                "error": "nbd_lease_held_active",
+                                "holder_id": existing.holder_id,
+                                "fencing_epoch": existing.fencing_epoch,
+                                "expires_at_ms": existing.expires_at_ms,
+                            })
+                        }
+                    }
+                }
+            }
+            Action::NbdLeaseRenew {
+                volume,
+                holder_id,
+                fencing_epoch,
+                ttl_ms,
+                now_ms,
+            } => {
+                let effective_ttl = (*ttl_ms).max(1_000);
+                match s.nbd_leases.get_mut(volume) {
+                    Some(existing)
+                        if !existing.fenced
+                            && existing.holder_id == *holder_id
+                            && existing.fencing_epoch == *fencing_epoch =>
+                    {
+                        existing.ttl_ms = effective_ttl;
+                        existing.granted_at_ms = existing.granted_at_ms.max(*now_ms);
+                        existing.expires_at_ms =
+                            existing.expires_at_ms.max(now_ms.saturating_add(effective_ttl));
+                        return Ok(json!({"ok": true, "lease": existing}));
+                    }
+                    Some(existing) => {
+                        return Ok(json!({
+                            "error": "stale_or_fenced_nbd_lease",
+                            "current_holder": existing.holder_id,
+                            "current_epoch": existing.fencing_epoch,
+                            "fenced": existing.fenced,
+                        }));
+                    }
+                    None => {
+                        return Ok(json!({"error": "nbd_lease_not_found"}));
+                    }
+                }
+            }
+            Action::NbdLeaseFence { volume, min_epoch } => {
+                let entry = s
+                    .nbd_leases
+                    .entry(volume.clone())
+                    .or_insert_with(|| NbdQuorumLease {
+                        volume: volume.clone(),
+                        holder_id: String::new(),
+                        fencing_epoch: (*min_epoch).max(1),
+                        ttl_ms: 0,
+                        granted_at_ms: 0,
+                        expires_at_ms: 0,
+                        fenced: true,
+                        committed_epoch_seq: 0,
+                        last_bundle_blake3: String::new(),
+                        firmware_blake3: String::new(),
+                    });
+                entry.fenced = true;
+                entry.fencing_epoch = entry.fencing_epoch.max(*min_epoch);
+                entry.expires_at_ms = 0;
+                json!({"ok": true, "lease": entry})
+            }
+            Action::NbdEpochCommit {
+                volume,
+                holder_id,
+                fencing_epoch,
+                epoch_seq,
+                bundle_blake3,
+                firmware_blake3,
+            } => match s.nbd_leases.get_mut(volume) {
+                Some(existing)
+                    if !existing.fenced
+                        && existing.holder_id == *holder_id
+                        && existing.fencing_epoch == *fencing_epoch =>
+                {
+                    if *epoch_seq < existing.committed_epoch_seq {
+                        json!({
+                            "error": "epoch_seq_regression",
+                            "committed_epoch_seq": existing.committed_epoch_seq,
+                        })
+                    } else {
+                        existing.committed_epoch_seq = *epoch_seq;
+                        existing.last_bundle_blake3 = bundle_blake3.clone();
+                        if !firmware_blake3.is_empty() {
+                            existing.firmware_blake3 = firmware_blake3.clone();
+                        }
+                        json!({"ok": true, "lease": existing})
+                    }
+                }
+                Some(existing) => json!({
+                    "error": "stale_or_fenced_nbd_lease",
+                    "current_holder": existing.holder_id,
+                    "current_epoch": existing.fencing_epoch,
+                    "fenced": existing.fenced,
+                }),
+                None => json!({"error": "nbd_lease_not_found"}),
+            },
         };
         s.seen.insert(c.id.clone(), (digest, result.clone()));
         s.seen_epochs.insert(c.id.clone(), c.epoch);
@@ -1449,19 +1646,21 @@ impl Cluster {
         }
         Ok(out)
     }
-    pub fn authorized(&self, headers: &axum::http::HeaderMap) -> bool {
+    pub fn authorized_bearer(&self, headers: &axum::http::HeaderMap) -> bool {
         let provided = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let expected = format!("Bearer {}", self.network.token);
-        let equal = provided.len() == expected.len()
+        provided.len() == expected.len()
             && provided
                 .bytes()
                 .zip(expected.bytes())
                 .fold(0u8, |a, (x, y)| a | (x ^ y))
-                == 0;
-        equal
+                == 0
+    }
+    pub fn authorized(&self, headers: &axum::http::HeaderMap) -> bool {
+        self.authorized_bearer(headers)
             && headers
                 .get("x-meshfs-topology")
                 .and_then(|v| v.to_str().ok())
@@ -1528,7 +1727,7 @@ impl Cluster {
                 .as_nanos()
         );
         let epoch = match &action {
-            Action::ReplayEpoch => 0,
+            Action::ReplayEpoch | Action::NbdLeaseRenew { .. } => 0,
             Action::Live(change) => change.epoch,
             _ => self
                 .dispatch(Command {
@@ -1696,6 +1895,33 @@ impl Cluster {
         } else {
             self.network
                 .rpc::<_, Value, StringError>(leader, &node, "namespace", ())
+                .await
+                .map_err(err)
+        }
+    }
+    pub async fn local_nbd_leases(&self) -> Result<BTreeMap<String, NbdQuorumLease>, String> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.raft.ensure_linearizable(),
+        )
+        .await
+        .map_err(|_| "quorum read deadline exceeded".to_string())?
+        .map_err(|e| e.to_string())?;
+        let s = self.machine.data.lock().await;
+        Ok(s.nbd_leases.clone())
+    }
+    pub async fn nbd_leases(&self) -> io::Result<BTreeMap<String, NbdQuorumLease>> {
+        let (leader, node) = self.leader()?;
+        if leader == self.config.node_id {
+            self.local_nbd_leases().await.map_err(err)
+        } else {
+            self.network
+                .rpc::<_, BTreeMap<String, NbdQuorumLease>, StringError>(
+                    leader,
+                    &node,
+                    "nbd_leases",
+                    (),
+                )
                 .await
                 .map_err(err)
         }
@@ -2523,6 +2749,116 @@ mod tests {
             .get("error")
             .is_some());
         assert!(state.volumes.contains_key("default"));
+    }
+
+    #[tokio::test]
+    async fn nbd_quorum_lease_linearizes_epoch_fencing_and_ttl_takeover() {
+        let (_guard, _, machine) = Builder.build().await.unwrap();
+        let mut s = MachineData::default();
+
+        // 1. Node-1 acquires initial lease (epoch 1, TTL 6000 ms at t=10_000)
+        let acq1 = epoch_command(
+            &s,
+            "acq-1",
+            Action::NbdLeaseAcquire {
+                volume: "desk-vol".into(),
+                holder_id: "node-1".into(),
+                ttl_ms: 6_000,
+                now_ms: 10_000,
+                force: false,
+            },
+        );
+        let r1 = machine.execute(&mut s, &acq1).unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["lease"]["fencing_epoch"], 1);
+        assert_eq!(r1["lease"]["expires_at_ms"], 16_000);
+
+        // 2. Node-2 attempts non-forced takeover while lease is still active (t=14_000 <= 16_000) -> REFUSED!
+        let steal_early = epoch_command(
+            &s,
+            "acq-2-early",
+            Action::NbdLeaseAcquire {
+                volume: "desk-vol".into(),
+                holder_id: "node-2".into(),
+                ttl_ms: 6_000,
+                now_ms: 14_000,
+                force: false,
+            },
+        );
+        let r_early = machine.execute(&mut s, &steal_early).unwrap();
+        assert_eq!(r_early["error"], "nbd_lease_held_active");
+        assert_eq!(s.nbd_leases["desk-vol"].holder_id, "node-1");
+
+        // 3. 500 fast 1-RTT renewals from node-1 must NOT rotate replay_epoch or bloat seen!
+        let admissions_before = s.replay_admissions;
+        for step in 1..=500u64 {
+            let ren = Command {
+                id: format!("ren-{step}"),
+                epoch: 0,
+                action: Action::NbdLeaseRenew {
+                    volume: "desk-vol".into(),
+                    holder_id: "node-1".into(),
+                    fencing_epoch: 1,
+                    ttl_ms: 6_000,
+                    now_ms: 10_000 + step * 100,
+                },
+            };
+            let rr = machine.execute(&mut s, &ren).unwrap();
+            assert_eq!(rr["ok"], true);
+        }
+        assert_eq!(s.replay_epoch, 0);
+        assert_eq!(s.replay_admissions, admissions_before);
+        assert_eq!(s.nbd_leases["desk-vol"].expires_at_ms, 66_000);
+
+        // 4. Commit replicated epoch 3 under fencing_epoch 1
+        let ep_commit = epoch_command(
+            &s,
+            "ep-commit-3",
+            Action::NbdEpochCommit {
+                volume: "desk-vol".into(),
+                holder_id: "node-1".into(),
+                fencing_epoch: 1,
+                epoch_seq: 3,
+                bundle_blake3: "deadbeef".into(),
+                firmware_blake3: "cafebabe".into(),
+            },
+        );
+        assert_eq!(machine.execute(&mut s, &ep_commit).unwrap()["ok"], true);
+
+        // 5. After TTL expiry (t=66_001 > 66_000), node-2 takes over cleanly -> fencing_epoch increments to 2!
+        let takeover = epoch_command(
+            &s,
+            "acq-2-valid",
+            Action::NbdLeaseAcquire {
+                volume: "desk-vol".into(),
+                holder_id: "node-2".into(),
+                ttl_ms: 6_000,
+                now_ms: 66_001,
+                force: false,
+            },
+        );
+        let r_take = machine.execute(&mut s, &takeover).unwrap();
+        assert_eq!(r_take["ok"], true);
+        assert_eq!(r_take["lease"]["fencing_epoch"], 2);
+        assert_eq!(r_take["lease"]["holder_id"], "node-2");
+        assert_eq!(r_take["lease"]["committed_epoch_seq"], 3);
+        assert_eq!(r_take["lease"]["firmware_blake3"], "cafebabe");
+
+        // 6. Zombie node-1 attempting to renew stale epoch 1 is deterministically fenced!
+        let zombie_ren = Command {
+            id: "zombie-ren".into(),
+            epoch: 0,
+            action: Action::NbdLeaseRenew {
+                volume: "desk-vol".into(),
+                holder_id: "node-1".into(),
+                fencing_epoch: 1,
+                ttl_ms: 6_000,
+                now_ms: 67_000,
+            },
+        };
+        let rz = machine.execute(&mut s, &zombie_ren).unwrap();
+        assert_eq!(rz["error"], "stale_or_fenced_nbd_lease");
+        assert_eq!(rz["current_epoch"], 2);
     }
 }
 

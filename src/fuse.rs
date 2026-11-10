@@ -64,6 +64,7 @@ impl LiveFs {
                     }
                     Ok(r) if r.status().as_u16() == 404 => return Err(libc::ENOENT),
                     Ok(r) if matches!(r.status().as_u16(), 409 | 428) => return Err(libc::ESTALE),
+                    Ok(r) if r.status().as_u16() == 507 => return Err(libc::ENOSPC),
                     _ => {}
                 }
             }

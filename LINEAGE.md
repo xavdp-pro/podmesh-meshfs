@@ -1,9 +1,9 @@
 # Lineage — podmesh-meshfs
 
-## Universal Multi-Storage & Distributed Engine — v2.4.1 (2026-10-28)
+## Sovereign CAS, Sentinel Anti-Ransomware & NBD Block Quorum Engine — v2.5.3 (2026-11-08)
 
-- **Current Version**: `2.4.0`
-- **Release Date**: `2026-10-28`
+- **Current Version**: `2.5.3`
+- **Release Date**: `2026-11-08`
 - **Extraction Origin (v2.4.1)**: Extracted from [`xavdp-pro/podmesh`](https://github.com/xavdp-pro/podmesh) (`crates/meshfs/` and `packaging/meshfs/`) together with the qualified standalone P2P engine (`bin/meshfs-p2p`) following the **SHAPER PHOENIX** modular separation architecture.
 - **Companion Lab Repository**: [`xavdp-pro/podmesh-meshfs-lab`](https://github.com/xavdp-pro/podmesh-meshfs-lab) (private)
 - **Related Ecosystem Components**:
@@ -19,8 +19,14 @@
    - Extracted into dedicated repository `xavdp-pro/podmesh-meshfs` (`v2.4.1`).
    - Integrated `bin/meshfs-p2p` for zero-central-server Peer-to-Peer 4 MB CAS replication and direct Podman volume consumption.
    - Separated Proxmox VE Perl storage integration into `xavdp-pro/podmesh-pve-plugin`.
-4. **v2.4.0 — Universal Multi-Storage Architecture & FastCDC / BLAKE3**:
-   - **Sortie du démonstrateur expérimental v2.4.1** : franchissement du cap de maturité industrielle.
-   - **Entrée dans l'ère multi-plateformes universelle** : support et qualification multi-environnements (Proxmox VE + TrueNAS + Synology + Windows + Podman).
-   - **Moteur de stockage haute performance** : réception atomique des chunks, découpage FastCDC et empreinte cryptographique BLAKE3 ultra-rapide garantissant un débit maximal sans saturation CPU.
-   - **Réseau P2P sans SPOF** : architecture WireGuard Dual-Hub résiliente sans point de défaillance unique.
+4. **v2.4.0 / v2.4.1 — Universal Multi-Storage Architecture & FastCDC / BLAKE3**:
+   - Graduated from experimental demonstrator to production-ready multi-storage engine.
+   - Added multi-environment support and qualification across Proxmox VE, TrueNAS, Synology, Windows, and Podman.
+   - Upgraded chunk addressing and Merkle verification to pure BLAKE3 with atomic chunk ingestion and FastCDC chunking.
+   - Established SPOF-free WireGuard Dual-Hub P2P replication topology.
+5. **v2.5.0–v2.5.2 — Sentinel Anti-Ransomware & Cryptographic Principal Isolation**:
+   - Kerckhoffs-compliant Fork-on-Alert quarantine, delta-entropy baseline tracking (`copy_source_inode` and `notify_rename`), and millisecond WORM snapshots.
+   - Per-principal quarantine isolation, constant-time HMAC `PrincipalContext` verification, server-side `VolumeClass::BlockImage`, and fail-closed merge authorization.
+6. **v2.5.3 — Crash-Consistent NBD Block Engine & OpenRaft Quorum Lease HA (Lots 1 & 2)**:
+   - Crash-consistent `FS_NOCOW_FL` + Btrfs-subvolume NBD block engine (`src/nbd.rs`) with monotonic `.nbdepoch` binary delta journals (`NBD_CMD_READ`, `WRITE`, `FLUSH`, `TRIM`, `WRITE_ZEROES`).
+   - OpenRaft quorum lease authority (`acquire_or_renew_lease`, `verify_lease_barrier`), lease self-fencing before every mutable block I/O, HTTP bundle replication (`export-bundle` / `import-bundle`), and cold-target seed bootstrap.

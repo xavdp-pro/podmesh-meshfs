@@ -31,7 +31,7 @@ def shannon_entropy(data: bytes) -> float:
 def main():
     print("=" * 65)
     print(" MESHFS STORAGE CRYPTOGRAPHIC QUALIFICATION HARNESS")
-    print(" Real Iron: Nested Proxmox Cluster on gbs-p4")
+    print(" Real Iron: Nested Proxmox Cluster on pve-site-a")
     print("=" * 65)
 
     # 1. Cluster Master Secret & Tenant Salt
@@ -43,7 +43,7 @@ def main():
     # 2. Generate 4MB Structured Test Data (simulating a database / VM raw disk chunk)
     print(f"\n[2] GENERATING 4MB STRUCTURED CAS TEST CHUNK:")
     magic_header = b"EXT4_SUPERBLOCK_0xEF53_PROXMOX_SOVEREIGN_SYSTEM_DISK_" * 512
-    db_records = b"RECORD_ID=9410_USER=admin_PASS_HASH=$6$rounds=656000$saltsalt$meshfs_secret_data_" * 8000
+    db_records = b"RECORD_ID=1001_USER=admin_PASS_HASH=$6$rounds=656000$saltsalt$meshfs_secret_data_" * 8000
     filler = b"\x00" * (4 * 1024 * 1024 - len(magic_header) - len(db_records))
     raw_chunk = magic_header + db_records + filler
     assert len(raw_chunk) == 4 * 1024 * 1024, f"Invalid chunk size: {len(raw_chunk)}"
@@ -82,7 +82,7 @@ def main():
 
     # Forensic checks: zero leakage of strings
     assert b"EXT4_SUPERBLOCK" not in encrypted_aes
-    assert b"RECORD_ID=9410" not in encrypted_aes
+    assert b"RECORD_ID=1001" not in encrypted_aes
     assert b"meshfs_secret" not in encrypted_aes
     print(f"    Forensic Leak Check  : ZERO PLAINTEXT SIGNATURES FOUND (100% Opaque)")
 

@@ -1,4 +1,4 @@
-# podmesh-meshfs (v2.4.1)
+# podmesh-meshfs (v2.5.3)
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
 > **Universal Multi-Platform (Proxmox VE + TrueNAS + Synology + Windows + Podman) 4 MB Content-Addressable & Distributed Storage Engine.**  
@@ -17,7 +17,7 @@
 
 ## Overview
 
-`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Transitioning from the experimental v2.4.1 demonstrator to **v2.4.0 universal multi-storage architecture**, it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
+`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Transitioning from the experimental v2.5.3 demonstrator to **v2.5.3 universal multi-storage architecture**, it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
 
 ### Key Capabilities
 
@@ -36,7 +36,7 @@
 
 ```text
 +-----------------------------------------------------------------------+
-|                       podmesh-meshfs (v2.4.1)                         |
+|                       podmesh-meshfs (v2.5.3)                         |
 +-----------------------------------+-----------------------------------+
 |     Pure Rust Daemon (meshfs)     |    Standalone P2P (meshfs-p2p)    |
 |                                   |                                   |
@@ -58,7 +58,7 @@
 
 | Path | Description |
 | :--- | :--- |
-| `Cargo.toml` | Rust package manifest (`meshfs` v2.4.1) |
+| `Cargo.toml` | Rust package manifest (`meshfs` v2.5.3) |
 | `src/main.rs` | Binary entrypoint and runtime dispatcher |
 | `src/cli.rs` | Command-line interface parser (`clap`) |
 | `src/engine.rs` | Core storage engine, atomic writes, and `FICLONE` reflink execution |
@@ -72,7 +72,7 @@
 | `src/storage.rs` | Local disk layout and SQLite metadata persistence |
 | `src/volume.rs` | Logical volume lifecycle and quota management |
 | `bin/meshfs-p2p` | Standalone Peer-to-Peer CAS replication engine for LAN clusters & Podman |
-| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.3.0_amd64.deb`) |
+| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.5.3_amd64.deb`) |
 
 ---
 
@@ -90,7 +90,7 @@ The compiled binary is generated at `target/release/meshfs`.
 
 ```bash
 ./packaging/build-deb-meshfs.sh
-sudo dpkg -i dist/podmesh-meshfs_2.3.0_amd64.deb
+sudo dpkg -i dist/podmesh-meshfs_2.5.3_amd64.deb
 ```
 
 This installs `/usr/bin/meshfs`, `/etc/meshfs/config.json`, and enables the `meshfs.service` systemd unit listening on port `7443`.

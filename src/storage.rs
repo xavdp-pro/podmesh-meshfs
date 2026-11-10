@@ -185,6 +185,14 @@ impl StorageDriver {
     /// Falls back to regular copy if FICLONE is not supported on the target filesystem.
     #[cfg(target_os = "linux")]
     pub fn clone_file(src: &Path, dest: &Path) -> io::Result<()> {
+        let _ = Self::clone_file_with_status(src, dest)?;
+        Ok(())
+    }
+
+    /// Performs a zero-copy CoW file reflink using `ioctl(FICLONE)` and returns `Ok(true)`
+    /// if kernel reflink succeeded (`Ok(false)` if fallback copy was used).
+    #[cfg(target_os = "linux")]
+    pub fn clone_file_with_status(src: &Path, dest: &Path) -> io::Result<bool> {
         let src_file = File::open(src)?;
         let dest_file = File::create(dest)?;
 
@@ -193,14 +201,12 @@ impl StorageDriver {
         };
 
         if ret == 0 {
-            // Kernel FICLONE succeeded: instant zero-copy reflink!
-            Ok(())
+            Ok(true)
         } else {
-            // Reflink not supported or cross-device: fallback to standard stream copy
             drop(dest_file);
             drop(src_file);
             std::fs::copy(src, dest)?;
-            Ok(())
+            Ok(false)
         }
     }
 
@@ -208,5 +214,11 @@ impl StorageDriver {
     pub fn clone_file(src: &Path, dest: &Path) -> io::Result<()> {
         std::fs::copy(src, dest)?;
         Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn clone_file_with_status(src: &Path, dest: &Path) -> io::Result<bool> {
+        std::fs::copy(src, dest)?;
+        Ok(false)
     }
 }

@@ -197,10 +197,49 @@ impl MeshFSEngine {
             });
             let mut rename = None;
             let mut remove = false;
+            let mut target_volume = r.volume.clone();
             match &r.operation {
                 Operation::Create => {}
-                Operation::Remove => remove = true,
-                Operation::Rename { to } => rename = Some(to.clone()),
+                Operation::Remove => {
+                    if let crate::sentinel::SentinelVerdict::QuarantineFork {
+                        branch_volume,
+                        tarpit_delay_ms,
+                        ..
+                    } = self.sentinel.inspect_metadata_op(
+                        &r.volume,
+                        &r.path,
+                        crate::sentinel::MetadataOp::Unlink,
+                    ) {
+                        let _ = self.ensure_baseline_worm_snapshot(&r.volume).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            tarpit_delay_ms.min(crate::sentinel::MAX_TARPIT_DELAY_MS),
+                        ))
+                        .await;
+                        target_volume = branch_volume;
+                    }
+                    remove = true;
+                }
+                Operation::Rename { to } => {
+                    if let crate::sentinel::SentinelVerdict::QuarantineFork {
+                        branch_volume,
+                        tarpit_delay_ms,
+                        ..
+                    } = self.sentinel.inspect_metadata_op(
+                        &r.volume,
+                        &r.path,
+                        crate::sentinel::MetadataOp::Rename { to: to.clone() },
+                    ) {
+                        let _ = self.ensure_baseline_worm_snapshot(&r.volume).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            tarpit_delay_ms.min(crate::sentinel::MAX_TARPIT_DELAY_MS),
+                        ))
+                        .await;
+                        target_volume = branch_volume;
+                    } else {
+                        self.sentinel.notify_rename(&r.volume, &r.path, to);
+                    }
+                    rename = Some(to.clone());
+                }
                 Operation::Write { offset, hex } => {
                     let bytes = hex::decode(hex).map_err(io::Error::other)?;
                     if bytes.len() > MAX_IO {
@@ -211,6 +250,21 @@ impl MeshFSEngine {
                         .ok_or_else(|| io::Error::other("offset overflow"))?;
                     if bytes.is_empty() {
                         return Ok(json!({"ok":true}));
+                    }
+                    if *offset == 0 {
+                        if let crate::sentinel::SentinelVerdict::QuarantineFork {
+                            branch_volume,
+                            tarpit_delay_ms,
+                            ..
+                        } = self.sentinel.inspect_mutation(&r.volume, &r.path, &bytes)
+                        {
+                            let _ = self.ensure_baseline_worm_snapshot(&r.volume).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                tarpit_delay_ms.min(crate::sentinel::MAX_TARPIT_DELAY_MS),
+                            ))
+                            .await;
+                            target_volume = branch_volume;
+                        }
                     }
                     let new_size = inode.size.max(end);
                     self.live_resize_blocks(&mut inode, new_size).await?;
@@ -229,7 +283,27 @@ impl MeshFSEngine {
                         inode.chunks[index].id = id;
                     }
                 }
-                Operation::Resize { size } => self.live_resize_blocks(&mut inode, *size).await?,
+                Operation::Resize { size } => {
+                    if *size == 0 && inode.size > 0 {
+                        if let crate::sentinel::SentinelVerdict::QuarantineFork {
+                            branch_volume,
+                            tarpit_delay_ms,
+                            ..
+                        } = self.sentinel.inspect_metadata_op(
+                            &r.volume,
+                            &r.path,
+                            crate::sentinel::MetadataOp::ZeroTruncate,
+                        ) {
+                            let _ = self.ensure_baseline_worm_snapshot(&r.volume).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                tarpit_delay_ms.min(crate::sentinel::MAX_TARPIT_DELAY_MS),
+                            ))
+                            .await;
+                            target_volume = branch_volume;
+                        }
+                    }
+                    self.live_resize_blocks(&mut inode, *size).await?;
+                }
             }
             inode.digest = digest(inode.size, &inode.chunks);
             inode.updated_at = chrono::Utc::now().to_rfc3339();
@@ -237,7 +311,7 @@ impl MeshFSEngine {
                 epoch,
                 id: r.id.clone(),
                 hash: hash.clone(),
-                volume: r.volume.clone(),
+                volume: target_volume,
                 path: r.path.clone(),
                 expected,
                 inode: if remove || rename.is_some() {

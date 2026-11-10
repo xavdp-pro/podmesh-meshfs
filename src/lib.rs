@@ -13,6 +13,7 @@ pub mod cluster;
 pub mod control;
 pub mod engine;
 pub mod merkle;
+pub mod sentinel;
 pub mod server;
 pub mod storage;
 pub mod volume;
@@ -21,9 +22,16 @@ pub use chunk::{blake3_digest, verify_cas_digest, ChunkRef, ChunkStore, CHUNK_SI
 pub use control::{query_control_socket, start_control_socket, ControlRequest, IntegrityReport};
 pub use engine::{MeshFSEngine, NodeInfo, StatusReport};
 pub use merkle::{compute_merkle_root, diff_trees, Inode, MerkleDiff};
+pub use sentinel::{
+    classify_format, derive_internal_hmac_key, evaluate_mutation, header_and_window_entropy,
+    next_worm_snapshot_name, shannon_entropy, sign_principal_context_hmac,
+    verify_principal_context_hmac, FileFormatClass, FileProfile, MutationSignal, PrincipalContext,
+    PrincipalSentinelState, SentinelEngine, SentinelTrigger, SentinelVerdict, VolumeClass,
+};
 pub use storage::{BackendFeatures, BackendInfo, StorageDriver, StorageMetrics};
 pub use volume::{Snapshot, Volume};
 
 pub mod live;
 pub mod fuse;
 pub mod docker_plugin;
+pub mod nbd;

@@ -13,7 +13,7 @@ pub const DEFAULT_SOCKET: &str = "/var/lib/meshfs/meshfs.sock";
 #[command(
     name = "meshfs",
     author = "Xavier DP <xavier@xavdp.pro>",
-    version = "2.4.1",
+    version = "2.5.3",
     about = "MeshFS — Ultra-lightweight Sovereign Distributed Filesystem for PodMesh & Proxmox VE",
     long_about = "MeshFS operates autonomously from 1 node to N nodes with zero Ceph dependencies.\nSplits files into immutable 4MB CAS SHA-256 chunks, manages Merkle trees and provides instant CoW snapshots."
 )]
@@ -60,6 +60,218 @@ pub enum Commands {
     Gc(GcArgs),
     /// Manage logical volume quotas
     Quota(QuotaCommand),
+    /// Kerckhoffs Anti-Ransomware Sentinel & Fork-on-Alert Quarantine operations
+    Sentinel(SentinelCommand),
+    /// Crash-Consistent NBD Block Engine for KVM/QEMU volumes (nbd+unix://)
+    Nbd(NbdCommand),
+}
+
+#[derive(Args, Debug)]
+pub struct NbdCommand {
+    #[command(subcommand)]
+    pub action: NbdSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NbdSubcommand {
+    /// Create a crash-consistent NOCOW block volume for KVM/QEMU
+    Create {
+        volume: String,
+        /// Volume logical size in bytes (must be a multiple of 65536)
+        #[arg(long)]
+        size_bytes: u64,
+        /// Initial lease holder node ID
+        #[arg(long, default_value = "local-node")]
+        holder: String,
+        /// Initial fencing epoch
+        #[arg(long, default_value_t = 1)]
+        epoch: u64,
+        /// Lease TTL in milliseconds (0 = until explicitly fenced/superseded)
+        #[arg(long, default_value_t = 0)]
+        lease_ttl_ms: u64,
+        /// Optional comma-separated 4 MiB base CAS chunk digests for lazy hydration
+        #[arg(long)]
+        base_chunks: Option<String>,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Serve a single-writer Unix Domain Socket NBD export (nbd+unix://)
+    Serve {
+        volume: String,
+        /// Unix socket path (e.g. /run/podmesh/nbd/vm0.sock)
+        #[arg(short, long)]
+        socket: PathBuf,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+        /// Optional local/cluster MeshFS OpenRaft endpoint (e.g. http://127.0.0.1:7443) for quorum lease heartbeat
+        #[arg(long)]
+        cluster_url: Option<String>,
+        /// Holder node identity registered in OpenRaft quorum lease
+        #[arg(long)]
+        holder_id: Option<String>,
+        /// Quorum lease TTL in milliseconds when --cluster-url is enabled
+        #[arg(long, default_value_t = 6000)]
+        lease_ttl_ms: u64,
+        /// Force quorum lease takeover even if prior holder's TTL has not elapsed
+        #[arg(long, default_value_t = false)]
+        force_acquire: bool,
+        /// Optional QEMU QMP Unix socket to send immediate 'stop' when quorum lease self-fences
+        #[arg(long)]
+        qmp_sock: Option<PathBuf>,
+    },
+    /// Inspect NBD volume 4-state extent map, NOCOW status, and fencing lease
+    Status {
+        volume: String,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Renew or rotate the volume fencing lease
+    LeaseSet {
+        volume: String,
+        #[arg(long)]
+        holder: String,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long, default_value_t = 0)]
+        lease_ttl_ms: u64,
+        #[arg(long, default_value_t = false)]
+        fenced: bool,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Immediately fence the local volume lease (triggers NBD EIO + QEMU io-error pause)
+    Fence {
+        volume: String,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Capture a flush-delimited FICLONE epoch snapshot and optional WAN/LAN .nbdepoch delta bundle
+    SnapshotEpoch {
+        volume: String,
+        #[arg(long)]
+        bundle_out: Option<PathBuf>,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Atomically import and verify a .nbdepoch delta bundle onto a standby replica
+    ImportEpoch {
+        volume: String,
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Export a full standby bootstrap seed bundle (base_epoch_seq = 0 -> committed_epoch_seq)
+    ExportSeed {
+        volume: String,
+        #[arg(long)]
+        bundle_out: PathBuf,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Convert a local raw image file into 4 MiB CAS chunks and initialize an NBD volume from it
+    ImportRaw {
+        volume: String,
+        #[arg(long)]
+        raw_file: PathBuf,
+        #[arg(long, default_value = "local-node")]
+        holder: String,
+        #[arg(long, default_value_t = 1)]
+        epoch: u64,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Query linearizable OpenRaft NBD lease status for a volume
+    QuorumStatus {
+        volume: String,
+        #[arg(long, default_value = "http://127.0.0.1:7443")]
+        cluster_url: String,
+    },
+    /// Acquire or take over an OpenRaft NBD volume lease and sync local lease.json
+    QuorumAcquire {
+        volume: String,
+        #[arg(long)]
+        holder: String,
+        #[arg(long, default_value_t = 6000)]
+        lease_ttl_ms: u64,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long, default_value = "http://127.0.0.1:7443")]
+        cluster_url: String,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Snapshot a live/offline NBD volume, push .nbdepoch (+ optional firmware) to standby peers, and commit in OpenRaft
+    PushEpoch {
+        volume: String,
+        #[arg(long)]
+        holder: String,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        firmware_file: Option<PathBuf>,
+        #[arg(long, default_value = "http://127.0.0.1:7443")]
+        cluster_url: String,
+        /// Comma-separated standby MeshFS HTTP URLs (e.g. http://10.200.2.254:7443,http://10.200.3.254:7443)
+        #[arg(long, default_value = "")]
+        peer_urls: String,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+    /// Pull and atomically stage a committed .nbdepoch (+ optional firmware) from local cache or peers
+    PullEpoch {
+        volume: String,
+        #[arg(long)]
+        epoch_seq: u64,
+        #[arg(long)]
+        expected_blake3: Option<String>,
+        #[arg(long)]
+        firmware_out: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        peer_urls: String,
+        #[arg(short, long, default_value = DEFAULT_DATA_DIR)]
+        data_dir: PathBuf,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct SentinelCommand {
+    #[command(subcommand)]
+    pub action: SentinelSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SentinelSubcommand {
+    /// Get Sentinel status and Fork-on-Alert quarantine state for a volume
+    Status {
+        #[arg(short, long, default_value = "default")]
+        volume: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Seed deterministic keyed canary tripwire files into a directory
+    SeedCanaries {
+        #[arg(short, long, default_value = "default")]
+        volume: String,
+        #[arg(short, long, default_value = "")]
+        dir: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Merge quarantined writes back into the canonical volume (false-positive recovery)
+    MergeQuarantine {
+        #[arg(short, long, default_value = "default")]
+        volume: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Discard the quarantine branch in O(1) while preserving canonical volume (confirmed attack)
+    DiscardQuarantine {
+        #[arg(short, long, default_value = "default")]
+        volume: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -174,7 +386,7 @@ pub struct InspectArgs {
 
 #[derive(Args, Debug)]
 pub struct JoinArgs {
-    /// Target node address (e.g. 192.168.1.10:7443)
+    /// Target node address (e.g. 192.0.2.10:7443)
     pub target: String,
 
     /// Security token (optional)

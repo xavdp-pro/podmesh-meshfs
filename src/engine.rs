@@ -5,6 +5,7 @@
 use crate::chunk::{blake3_digest, verify_cas_digest, ChunkRef, ChunkStore, CHUNK_SIZE};
 use crate::cluster::{Action, Cluster, MAX_INLINE_BYTES};
 use crate::merkle::Inode;
+use crate::sentinel::{SentinelEngine, SentinelVerdict};
 use crate::storage::{StorageDriver, StorageMetrics};
 use crate::volume::{Snapshot, Volume};
 use chrono::Utc;
@@ -181,6 +182,7 @@ pub struct MeshFSEngine {
     pub driver: StorageDriver,
     pub state: Arc<RwLock<EngineState>>,
     pub cluster: Arc<OnceLock<Arc<Cluster>>>,
+    pub sentinel: Arc<SentinelEngine>,
 }
 
 impl MeshFSEngine {
@@ -201,6 +203,7 @@ impl MeshFSEngine {
             Self::default_state(cluster_name, listen_port)
         };
 
+        let sentinel = Arc::new(SentinelEngine::new());
         let engine = Self {
             data_dir: data_dir.to_path_buf(),
             meta_dir,
@@ -209,6 +212,7 @@ impl MeshFSEngine {
             driver,
             state: Arc::new(RwLock::new(initial_state)),
             cluster: Arc::new(OnceLock::new()),
+            sentinel,
         };
 
         // Ensure state is persisted
@@ -568,13 +572,158 @@ impl MeshFSEngine {
         Ok(synced)
     }
 
+    /// Ensures that if `file_path` already exists in `volume_name`, its structural/entropy
+    /// profile is loaded into `SentinelEngine` before evaluating an overwrite mutation.
+    async fn ensure_previous_profile(&self, volume_name: &str, file_path: &str) {
+        if self.sentinel.has_file_profile(volume_name, file_path) {
+            return;
+        }
+        let first_chunk_id = {
+            let state = self.state.read().await;
+            state
+                .volumes
+                .get(volume_name)
+                .and_then(|v| v.files.get(file_path))
+                .and_then(|inode| inode.chunks.first())
+                .map(|c| c.id.clone())
+        };
+        if let Some(cid) = first_chunk_id {
+            if let Ok(bytes) = self.chunk_store.read_chunk(&cid) {
+                self.sentinel
+                    .record_clean_write(volume_name, file_path, &bytes);
+            }
+        }
+    }
+
+    /// Freezes an immutable baseline WORM snapshot (`snap_worm_pre_alert_<epoch_ms>_<seq>`) of the
+    /// canonical volume if not already frozen for the current alert episode.
+    pub(crate) async fn ensure_baseline_worm_snapshot(
+        &self,
+        volume_name: &str,
+    ) -> io::Result<String> {
+        if let Some(existing) = self.sentinel.frozen_snapshot_for(volume_name) {
+            return Ok(existing);
+        }
+        let snap_name = crate::sentinel::next_worm_snapshot_name();
+        {
+            let mut state = self.state.write().await;
+            let vol = state
+                .volumes
+                .entry(volume_name.to_string())
+                .or_insert_with(|| Volume::new(volume_name));
+            vol.recompute_merkle();
+            let snap = Snapshot::create_from_volume(vol, Some(&snap_name));
+            state.snapshots.insert(0, snap);
+        }
+        self.sentinel.set_frozen_snapshot(volume_name, &snap_name);
+        Ok(snap_name)
+    }
+
+    /// Enforces the strict physical quota cap (`max_quarantine_bytes`) on `<volume>__quarantine`.
+    async fn ensure_quarantine_quota(
+        &self,
+        branch_volume: &str,
+        file_path: &str,
+        new_size: u64,
+        max_quarantine_bytes: u64,
+    ) -> io::Result<()> {
+        let state = self.state.read().await;
+        let current_other = state
+            .volumes
+            .get(branch_volume)
+            .map(|vol| {
+                let existing = vol.files.get(file_path).map(|i| i.size).unwrap_or(0);
+                vol.total_bytes().saturating_sub(existing)
+            })
+            .unwrap_or(0);
+        if current_other.saturating_add(new_size) > max_quarantine_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "quarantine branch quota exceeded (ENOSPC)",
+            ));
+        }
+        Ok(())
+    }
+
     /// Stores a file into a volume, splitting it into 4MB CAS chunks.
+    /// Consults `SentinelEngine` before mutating canonical state ("Fork-on-Alert").
     pub async fn put_file(
         &self,
         volume_name: &str,
         file_path: &str,
         content: &[u8],
     ) -> io::Result<Inode> {
+        self.put_file_with_principal(
+            volume_name,
+            file_path,
+            content,
+            &crate::sentinel::PrincipalContext::local_fuse(),
+        )
+        .await
+    }
+
+    /// Leader-First Deterministic File Write with Per-Principal Attribution:
+    /// `SentinelEngine::inspect_write` and the bounded tarpit sleep execute on the leader
+    /// *before* appending the resolved `target_volume` (`Action::Put`) to the OpenRaft log entry,
+    /// ensuring state-machine `apply()` is 100% deterministic across all replicas.
+    pub async fn put_file_with_principal(
+        &self,
+        volume_name: &str,
+        file_path: &str,
+        content: &[u8],
+        principal: &crate::sentinel::PrincipalContext,
+    ) -> io::Result<Inode> {
+        let mut target_volume = volume_name.to_string();
+        let mut is_quarantined = false;
+
+        if !volume_name.ends_with("__quarantine") {
+            self.ensure_previous_profile(volume_name, file_path).await;
+            if let Some(ref copy_src) = principal.copy_source_inode {
+                self.ensure_previous_profile(volume_name, copy_src).await;
+            }
+            if self.sentinel.get_volume_class(volume_name)
+                == crate::sentinel::VolumeClass::BlockImage
+            {
+                let _ = self.ensure_baseline_worm_snapshot(volume_name).await;
+            }
+            match self
+                .sentinel
+                .inspect_write(volume_name, file_path, content, principal)
+            {
+                SentinelVerdict::Allow => {}
+                SentinelVerdict::QuarantineFork {
+                    branch_volume,
+                    reason,
+                    tarpit_delay_ms,
+                } => {
+                    tracing::warn!(
+                        volume = %volume_name,
+                        branch = %branch_volume,
+                        path = %file_path,
+                        reason = %reason,
+                        "MeshFS Sentinel Fork-on-Alert: freezing canonical snapshot and routing write to quarantine branch"
+                    );
+                    self.ensure_baseline_worm_snapshot(volume_name).await?;
+                    let max_q = self.sentinel.max_quarantine_bytes(volume_name);
+                    self.ensure_quarantine_quota(
+                        &branch_volume,
+                        file_path,
+                        content.len() as u64,
+                        max_q,
+                    )
+                    .await?;
+                    if tarpit_delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            tarpit_delay_ms.min(crate::sentinel::MAX_TARPIT_DELAY_MS),
+                        ))
+                        .await;
+                    }
+                    target_volume = branch_volume;
+                    is_quarantined = true;
+                }
+            }
+        }
+
         if let Some(c) = self.cluster.get() {
             if content.len() > MAX_INLINE_BYTES {
                 return Err(io::Error::new(
@@ -582,19 +731,28 @@ impl MeshFSEngine {
                     "clustered file limit is 16 MiB",
                 ));
             }
-            return serde_json::from_value(
+            let res: Inode = serde_json::from_value(
                 c.write(Action::Put {
-                    volume: volume_name.into(),
+                    volume: target_volume.clone(),
                     path: file_path.into(),
                     hex: hex::encode(content),
                     at: Utc::now().to_rfc3339(),
                 })
                 .await?,
             )
-            .map_err(io::Error::other);
+            .map_err(io::Error::other)?;
+            if !is_quarantined && !volume_name.ends_with("__quarantine") {
+                self.sentinel
+                    .record_clean_write(volume_name, file_path, content);
+            }
+            return Ok(res);
         }
+
         let size = content.len() as u64;
-        self.ensure_volume_quota(volume_name, file_path, size).await?;
+        if !is_quarantined {
+            self.ensure_volume_quota(&target_volume, file_path, size)
+                .await?;
+        }
         let file_digest = format!("blake3:{}", blake3_digest(content));
         let mut chunks = Vec::new();
 
@@ -625,11 +783,24 @@ impl MeshFSEngine {
 
         {
             let mut state = self.state.write().await;
+            let max_q = if is_quarantined {
+                Some(self.sentinel.max_quarantine_bytes(volume_name))
+            } else {
+                None
+            };
             let vol = state
                 .volumes
-                .entry(volume_name.to_string())
-                .or_insert_with(|| Volume::new(volume_name));
+                .entry(target_volume.clone())
+                .or_insert_with(|| Volume::new(&target_volume));
+            if let Some(mq) = max_q {
+                vol.max_bytes = Some(mq);
+            }
             vol.insert_file(inode.clone());
+        }
+
+        if !is_quarantined && !volume_name.ends_with("__quarantine") {
+            self.sentinel
+                .record_clean_write(volume_name, file_path, content);
         }
 
         self.persist_state().await?;
@@ -638,13 +809,47 @@ impl MeshFSEngine {
 
     /// Stream bytes into bounded replicated blocks; publish the inode only after
     /// every block has committed. Interrupted uploads leave the old path intact.
+    /// Consults `SentinelEngine` ("Fork-on-Alert") before publishing.
     pub async fn put_stream<R: tokio::io::AsyncRead + Unpin + Send>(
         &self,
         volume: &str,
         path: &str,
+        reader: R,
+    ) -> io::Result<Inode> {
+        self.put_stream_with_principal(
+            volume,
+            path,
+            reader,
+            &crate::sentinel::PrincipalContext::local_fuse(),
+        )
+        .await
+    }
+
+    /// Leader-First Deterministic Stream Upload with Per-Principal Attribution:
+    /// Evaluates `SentinelEngine::inspect_write` on the leading chunk and applies the bounded
+    /// tarpit sleep on the leader *before* committing `Action::CommitFile` to the Raft log.
+    pub async fn put_stream_with_principal<R: tokio::io::AsyncRead + Unpin + Send>(
+        &self,
+        volume: &str,
+        path: &str,
         mut reader: R,
+        principal: &crate::sentinel::PrincipalContext,
     ) -> io::Result<Inode> {
         use tokio::io::AsyncReadExt;
+        if !volume.ends_with("__quarantine") {
+            self.ensure_previous_profile(volume, path).await;
+            if let Some(ref copy_src) = principal.copy_source_inode {
+                self.ensure_previous_profile(volume, copy_src).await;
+            }
+            if self.sentinel.get_volume_class(volume) == crate::sentinel::VolumeClass::BlockImage {
+                let _ = self.ensure_baseline_worm_snapshot(volume).await;
+            }
+        }
+        let mut target_volume = volume.to_string();
+        let mut is_quarantined = false;
+        let mut first_chunk_sample: Option<Vec<u8>> = None;
+        let max_q = self.sentinel.max_quarantine_bytes(volume);
+
         let mut buffer = vec![0; CHUNK_SIZE];
         let mut size = 0u64;
         let mut hash = blake3::Hasher::new();
@@ -663,6 +868,34 @@ impl MeshFSEngine {
                 break;
             }
             let bytes = &buffer[..used];
+            if first_chunk_sample.is_none() {
+                first_chunk_sample = Some(bytes[..bytes.len().min(65_536)].to_vec());
+                if !volume.ends_with("__quarantine") {
+                    if let SentinelVerdict::QuarantineFork {
+                        branch_volume,
+                        reason,
+                        tarpit_delay_ms,
+                    } = self.sentinel.inspect_write(volume, path, bytes, principal)
+                    {
+                        tracing::warn!(
+                            volume = %volume,
+                            branch = %branch_volume,
+                            path = %path,
+                            reason = %reason,
+                            "MeshFS Sentinel Fork-on-Alert (stream): freezing canonical snapshot and routing stream to quarantine branch"
+                        );
+                        self.ensure_baseline_worm_snapshot(volume).await?;
+                        if tarpit_delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                tarpit_delay_ms.min(crate::sentinel::MAX_TARPIT_DELAY_MS),
+                            ))
+                            .await;
+                        }
+                        target_volume = branch_volume;
+                        is_quarantined = true;
+                    }
+                }
+            }
             hash.update(bytes);
             let digest = format!("blake3:{}", blake3_digest(bytes));
             let id = if let Some(c) = self.cluster.get() {
@@ -693,7 +926,12 @@ impl MeshFSEngine {
             size = size
                 .checked_add(used as u64)
                 .ok_or_else(|| io::Error::other("file size overflow"))?;
-            self.ensure_volume_quota(volume, path, size).await?;
+            if is_quarantined {
+                self.ensure_quarantine_quota(&target_volume, path, size, max_q)
+                    .await?;
+            } else {
+                self.ensure_volume_quota(&target_volume, path, size).await?;
+            }
         }
         let inode = Inode {
             revision: 0,
@@ -705,21 +943,36 @@ impl MeshFSEngine {
             updated_at: Utc::now().to_rfc3339(),
         };
         if let Some(c) = self.cluster.get() {
-            return serde_json::from_value(
+            let committed: Inode = serde_json::from_value(
                 c.write(Action::CommitFile {
-                    volume: volume.into(),
+                    volume: target_volume,
                     inode,
                 })
                 .await?,
             )
-            .map_err(io::Error::other);
+            .map_err(io::Error::other)?;
+            if !is_quarantined && !volume.ends_with("__quarantine") {
+                if let Some(ref sample) = first_chunk_sample {
+                    self.sentinel.record_clean_write(volume, path, sample);
+                }
+            }
+            return Ok(committed);
         }
         {
             let mut s = self.state.write().await;
-            s.volumes
-                .entry(volume.into())
-                .or_insert_with(|| Volume::new(volume))
-                .insert_file(inode.clone());
+            let vol = s
+                .volumes
+                .entry(target_volume.clone())
+                .or_insert_with(|| Volume::new(&target_volume));
+            if is_quarantined {
+                vol.max_bytes = Some(max_q);
+            }
+            vol.insert_file(inode.clone());
+        }
+        if !is_quarantined && !volume.ends_with("__quarantine") {
+            if let Some(ref sample) = first_chunk_sample {
+                self.sentinel.record_clean_write(volume, path, sample);
+            }
         }
         self.persist_state().await?;
         Ok(inode)
@@ -895,6 +1148,14 @@ impl MeshFSEngine {
         volume_name: &str,
         snapshot_name: &str,
     ) -> io::Result<bool> {
+        if snapshot_name.starts_with("snap_worm_pre_alert_")
+            && self.sentinel.is_quarantine_active(volume_name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WORM pre-alert snapshot cannot be deleted while volume quarantine is active",
+            ));
+        }
         if let Some(c) = self.cluster.get() {
             return serde_json::from_value(
                 c.write(Action::DeleteSnapshot {
@@ -918,6 +1179,237 @@ impl MeshFSEngine {
             self.persist_state().await?;
         }
         Ok(removed)
+    }
+
+    /// Returns Sentinel anti-ransomware and Fork-on-Alert quarantine status for `volume`.
+    pub async fn sentinel_status(&self, volume: &str) -> serde_json::Value {
+        let mut report = self.sentinel.status(volume);
+        let q_vol_name = SentinelEngine::quarantine_volume_name(volume);
+        let state = self.state.read().await;
+        let (canonical_files, canonical_bytes) = state
+            .volumes
+            .get(volume)
+            .map(|v| (v.files.len(), v.total_bytes()))
+            .unwrap_or((0, 0));
+        let (quarantine_files, quarantine_bytes) = state
+            .volumes
+            .get(&q_vol_name)
+            .map(|v| (v.files.len(), v.total_bytes()))
+            .unwrap_or((0, 0));
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert(
+                "canonical_files_count".to_string(),
+                serde_json::json!(canonical_files),
+            );
+            obj.insert(
+                "canonical_logical_bytes".to_string(),
+                serde_json::json!(canonical_bytes),
+            );
+            obj.insert(
+                "quarantine_files_count".to_string(),
+                serde_json::json!(quarantine_files),
+            );
+            obj.insert(
+                "quarantine_logical_bytes".to_string(),
+                serde_json::json!(quarantine_bytes),
+            );
+        }
+        report
+    }
+
+    /// Deterministically generates and seeds Kerckhoffs-compliant `blake3::keyed_hash`
+    /// canary bait files into `volume` under `dir`.
+    pub async fn seed_canaries(&self, volume: &str, dir: &str) -> io::Result<Vec<String>> {
+        let canaries = self.sentinel.generate_canaries_for_dir(volume, dir);
+        let mut paths = Vec::with_capacity(canaries.len());
+        let mut inodes = Vec::with_capacity(canaries.len());
+
+        for (rel_path, payload) in &canaries {
+            let chunk_id = self.chunk_store.write_chunk(payload)?;
+            let inode = Inode {
+                revision: 0,
+                path: rel_path.clone(),
+                size: payload.len() as u64,
+                digest: format!("blake3:{}", blake3_digest(payload)),
+                chunks_count: 1,
+                chunks: vec![ChunkRef {
+                    id: chunk_id,
+                    size: payload.len(),
+                    offset: 0,
+                }],
+                updated_at: Utc::now().to_rfc3339(),
+            };
+            paths.push(rel_path.clone());
+            inodes.push(inode);
+        }
+
+        {
+            let mut state = self.state.write().await;
+            let vol = state
+                .volumes
+                .entry(volume.to_string())
+                .or_insert_with(|| Volume::new(volume));
+            for inode in inodes {
+                vol.insert_file(inode);
+            }
+        }
+
+        self.sentinel.register_canaries(volume, &canaries);
+        self.persist_state().await?;
+        Ok(paths)
+    }
+
+    /// Renames an inode within `volume_name` (`from_path -> to_path`) while consulting
+    /// `SentinelEngine::inspect_metadata_op` and propagating Delta-Entropy lineage via
+    /// `SentinelEngine::notify_rename`.
+    pub async fn rename_file(
+        &self,
+        volume_name: &str,
+        from_path: &str,
+        to_path: &str,
+    ) -> io::Result<Inode> {
+        self.ensure_previous_profile(volume_name, from_path).await;
+        if let SentinelVerdict::QuarantineFork {
+            reason,
+            tarpit_delay_ms,
+            ..
+        } = self.sentinel.inspect_metadata_op(
+            volume_name,
+            from_path,
+            crate::sentinel::MetadataOp::Rename {
+                to: to_path.to_string(),
+            },
+        ) {
+            let _ = self.ensure_baseline_worm_snapshot(volume_name).await;
+            if tarpit_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    tarpit_delay_ms.min(crate::sentinel::MAX_TARPIT_DELAY_MS),
+                ))
+                .await;
+            }
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+        }
+
+        let clean_from = from_path.trim_start_matches('/').to_string();
+        let clean_to = to_path.trim_start_matches('/').to_string();
+        let renamed_inode = {
+            let mut state = self.state.write().await;
+            let vol = state.volumes.get_mut(volume_name).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Volume '{}' not found", volume_name),
+                )
+            })?;
+            let mut inode = vol
+                .files
+                .remove(&clean_from)
+                .or_else(|| vol.files.remove(from_path))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("File '{}:{}' not found", volume_name, from_path),
+                    )
+                })?;
+            inode.path = clean_to.clone();
+            inode.updated_at = Utc::now().to_rfc3339();
+            vol.insert_file(inode.clone());
+            inode
+        };
+
+        self.sentinel.notify_rename(volume_name, from_path, to_path);
+        self.persist_state().await?;
+        Ok(renamed_inode)
+    }
+
+    /// False-Positive Recovery: merges all quarantined inodes from `<volume>__quarantine`
+    /// back into canonical `<volume>` with zero data loss and clears the Sentinel alert state.
+    pub async fn merge_quarantine(&self, volume: &str) -> io::Result<usize> {
+        self.merge_quarantine_authorized(volume, None).await
+    }
+
+    /// Dual-Authorized & CAS-Verified False-Positive Recovery:
+    /// 1. Fails closed by default if `MESHFS_QUARANTINE_APPROVAL_TOKEN` is unset or if
+    ///    `approval_token` does not match in constant time (`constant_time_eq`).
+    /// 2. Re-verifies cryptographic BLAKE3 chunk integrity (`read_chunk`) of every quarantined
+    ///    inode before promoting it into canonical `<volume>`.
+    pub async fn merge_quarantine_authorized(
+        &self,
+        volume: &str,
+        approval_token: Option<&str>,
+    ) -> io::Result<usize> {
+        if !self.sentinel.verify_approval_token(approval_token) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "fail-closed: valid dual-authorization approval_token required to merge quarantine branch",
+            ));
+        }
+
+        let q_vol_name = SentinelEngine::quarantine_volume_name(volume);
+        let candidate_inodes: Vec<Inode> = {
+            let state = self.state.read().await;
+            state
+                .volumes
+                .get(&q_vol_name)
+                .map(|qv| qv.files.values().cloned().collect())
+                .unwrap_or_default()
+        };
+
+        // Pre-verify cryptographic integrity of every chunk before mutating canonical state
+        let mut first_chunks: HashMap<String, Vec<u8>> = HashMap::new();
+        for inode in &candidate_inodes {
+            for (idx, chunk_ref) in inode.chunks.iter().enumerate() {
+                let bytes = self.chunk_store.read_chunk(&chunk_ref.id)?;
+                if idx == 0 {
+                    first_chunks.insert(inode.path.clone(), bytes);
+                }
+            }
+        }
+
+        let merged_inodes: Vec<Inode> = {
+            let mut state = self.state.write().await;
+            let q_vol = state.volumes.remove(&q_vol_name);
+            let mut collected = Vec::new();
+            if let Some(qv) = q_vol {
+                let canonical = state
+                    .volumes
+                    .entry(volume.to_string())
+                    .or_insert_with(|| Volume::new(volume));
+                for (_, inode) in qv.files {
+                    canonical.insert_file(inode.clone());
+                    collected.push(inode);
+                }
+            }
+            collected
+        };
+
+        for inode in &merged_inodes {
+            if let Some(bytes) = first_chunks.get(&inode.path) {
+                self.sentinel
+                    .record_clean_write(volume, &inode.path, bytes);
+            }
+        }
+
+        self.sentinel.clear_quarantine(volume);
+        self.persist_state().await?;
+        Ok(merged_inodes.len())
+    }
+
+    /// Confirmed Ransomware Response: discards the `<volume>__quarantine` CoW branch in O(1)
+    /// and clears the Sentinel alert state while leaving canonical `<volume>` 100% intact.
+    pub async fn discard_quarantine(&self, volume: &str) -> io::Result<usize> {
+        let q_vol_name = SentinelEngine::quarantine_volume_name(volume);
+        let discarded_count = {
+            let mut state = self.state.write().await;
+            state
+                .volumes
+                .remove(&q_vol_name)
+                .map(|qv| qv.files.len())
+                .unwrap_or(0)
+        };
+
+        self.sentinel.clear_quarantine(volume);
+        self.persist_state().await?;
+        Ok(discarded_count)
     }
 
     /// Lists snapshots, optionally filtered by volume.

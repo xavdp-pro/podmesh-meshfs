@@ -1,6 +1,6 @@
 [package]
 name = "meshfs"
-version = "2.4.1"
+version = "2.5.3"
 edition = "2021"
 authors = ["Xavier DP <xavier@xavdp.pro>", "PodMesh Team"]
 description = "High-performance distributed CAS filesystem and storage engine for PodMesh & Proxmox VE"

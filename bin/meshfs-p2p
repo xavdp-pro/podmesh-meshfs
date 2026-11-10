@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 MeshFS P2P Replicated Engine v2.4.0 (Pure Peer-to-Peer Storage Engine)
-- Cluster: 3 Nodes on physical host p4 (192.168.10.246)
-    Node 1: 192.168.10.140 (meshfs-p2p-node1)
-    Node 2: 192.168.10.143 (meshfs-p2p-node2)
-    Node 3: 192.168.10.142 (meshfs-p2p-node3)
+- Cluster: 3 Nodes on appliance cluster host (198.51.100.246)
+    Node 1: 198.51.100.140 (meshfs-p2p-node1)
+    Node 2: 198.51.100.143 (meshfs-p2p-node2)
+    Node 3: 198.51.100.142 (meshfs-p2p-node3)
 - Features:
     * 4MB CAS chunking + SHA-256 Merkle root computation
     * Full P2P broadcast & multi-threaded chunk replication
@@ -24,9 +24,9 @@ import threading
 import socket
 
 NODES = [
-    {"id": "node-1", "host": "192.168.10.140", "name": "meshfs-p2p-node1"},
-    {"id": "node-2", "host": "192.168.10.143", "name": "meshfs-p2p-node2"},
-    {"id": "node-3", "host": "192.168.10.142", "name": "meshfs-p2p-node3"}
+    {"id": "node-1", "host": "198.51.100.140", "name": "meshfs-p2p-node1"},
+    {"id": "node-2", "host": "198.51.100.143", "name": "meshfs-p2p-node2"},
+    {"id": "node-3", "host": "198.51.100.142", "name": "meshfs-p2p-node3"}
 ]
 
 DATA_DIR = os.environ.get("MESHFS_DATA_DIR", "/var/lib/meshfs-pool" if os.geteuid() == 0 else os.path.expanduser("~/.meshfs"))
@@ -86,10 +86,10 @@ class MeshFSP2PEngine:
     def _detect_local_ip(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            s.connect(('192.168.10.1', 1))
+            s.connect(('198.51.100.1', 1))
             return s.getsockname()[0]
         except Exception:
-            return "192.168.10.140"
+            return "198.51.100.140"
         finally:
             s.close()
 
