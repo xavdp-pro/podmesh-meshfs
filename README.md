@@ -160,7 +160,7 @@ The MeshFS daemon exposes a JSON REST API consumed by `podmesh`, [`podmesh-pve-p
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE) for details.
+Licensed under the GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for details.
 
 ## Work with Xavier de Poorter
 
