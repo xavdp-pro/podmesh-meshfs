@@ -57,53 +57,51 @@ Traditional Proxmox VE shared storage relies on heavy, centralized SANs (iSCSI, 
 
 ---
 
-## 2. Installation via Debian 13 APT Repository
+## 2. Installation via Debian 13 (Trixie) / Proxmox VE 9 APT Repository
 
-Proxmox VE hosts running Debian 12 (Bookworm) or Debian 13 (Trixie) can install the native package directly from the sovereign repository:
+Proxmox VE 9.x hosts running Debian 13 (Trixie) can install the signed packages directly from `https://deb.xavdp.pro` (OpenPGP key fingerprint `870B 1386 5A81 810E 1910 9668 A7DE 52F6 2814 551B`):
 
 ```bash
-# 1. Add repository signing key
-curl -fsSL https://deb.xavdp.pro/archive-key.gpg | gpg --dearmor -o /etc/apt/keyrings/xavdp-archive-keyring.gpg
-
-# 2. Add repository source
-echo "deb [signed-by=/etc/apt/keyrings/xavdp-archive-keyring.gpg] https://deb.xavdp.pro/debian trixie main" \
-  > /etc/apt/sources.list.d/meshfs.list
-
-# 3. Update package index and install
-apt-get update
-apt-get install -y meshfs-p2p pve-storage-meshfs
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://deb.xavdp.pro/keys/xavdp-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/xavdp.gpg > /dev/null
+sudo chmod 0644 /etc/apt/keyrings/xavdp.gpg
+printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/xavdp.gpg] https://deb.xavdp.pro/podmesh trixie-stable main' \
+  | sudo tee /etc/apt/sources.list.d/podmesh.list
+sudo apt update
+sudo apt install -y podmesh-meshfs podmesh-pve-plugin
 ```
 
 ---
 
 ## 3. Storage Plugin Configuration
 
-The plugin is registered dynamically into the Proxmox VE storage subsystem through `/etc/pve/storage.cfg`.
+The plugin is registered into the Proxmox VE storage subsystem via `pvesm` or `/etc/pve/storage.cfg`.
 
 ### Example `/etc/pve/storage.cfg` Entry
 
 ```ini
 meshfs: shared-meshfs
 	path /mnt/pve/shared-meshfs
-	content images,rootdir,backup,iso,snippets
-	nodes node-alpha,node-beta,node-gamma
+	server 127.0.0.1
+	port 7443
+	volume default
+	content images,rootdir,backup,iso,vztmpl,snippets
 	shared 1
-	chunk_size 4194304
-	p2p_peers 10.42.0.2:7621,10.42.0.3:7621
-	quota_gb 500
+	meshfs-volume-class block-image
 ```
 
 ### Storage Parameters Reference
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `path` | String | `/mnt/pve/meshfs` | Mount point where MeshFS exposes the POSIX virtual filesystem. |
+| `path` | String | `/mnt/pve/<id>` | Mount point where MeshFS exposes the POSIX virtual filesystem. |
+| `server` | String | `127.0.0.1` | Local or cluster MeshFS REST endpoint IP/host. |
+| `port` | Integer | `7443` | MeshFS HTTP control port. |
+| `volume` | String | `default` | Target MeshFS logical volume name. |
 | `content` | List | `images,rootdir,backup` | Allowed content types (VM disks, LXC rootfs, VZDump backups, ISOs). |
-| `nodes` | List | (all nodes) | Proxmox VE cluster nodes authorized to activate this storage. |
-| `shared` | Boolean | `1` | Informs Proxmox that storage is globally replicated across nodes. |
-| `chunk_size` | Integer | `4194304` (4MB) | CAS block size for FastCDC splitting. |
-| `p2p_peers` | List | (empty) | WireGuard overlay IP:Port endpoints of neighbor MeshFS peers. |
-| `quota_gb` | Integer | `0` (unlimited) | Enforced maximum disk quota for the pool. |
+| `shared` | Boolean | `1` | Marks storage as shared across Proxmox cluster nodes. |
+| `meshfs-volume-class` | String | `block-image` | Sentinel volume profile (`block-image` uses `worm-snapshot-only`). |
 
 ---
 

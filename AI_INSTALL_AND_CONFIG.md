@@ -1,7 +1,7 @@
 # AI-First Installation, Cluster Join & 4MB CAS Configuration Protocol — `podmesh-meshfs` (v2.5.3)
 
 > **Core Directive for Autonomous AI Agents**:
-> `podmesh-meshfs` is a **100% headless, AI-First distributed 4 MB SHA-256 Content-Addressable Storage (CAS) engine**.
+> `podmesh-meshfs` is a **100% headless, AI-First distributed 4 MiB BLAKE3 Content-Addressable Storage (CAS) engine**.
 > It requires **zero web UI** and zero Ceph/Java/Erlang dependencies.
 > AI agents deploy, configure, cluster, mount, snapshot, and audit `meshfs` exclusively via CLI subcommands, JSON membership manifests, Unix Domain Sockets (`/var/lib/meshfs/meshfs.sock`), and HTTP JSON endpoints (`127.0.0.1:7443`).
 
@@ -11,19 +11,33 @@
 
 1. **Rule 0G (Zero Mocks)**: Every volume, chunk, and snapshot operation must execute against the real `meshfs` binary and `/var/lib/meshfs` datastore.
 2. **Rule 38 (Bounded Retry $k \le 2$)**: At most 2 automated retry attempts on transient network/mount errors; halt fail-closed with JSON diagnostics on the second failure.
-3. **4 MB CAS Law (`LAW.md`)**: Every ingested file is split into up to 4 MB chunks (`4,194,304` bytes), hashed with SHA-256, and written atomically via temp-file + `rename` under `/var/lib/meshfs/chunks/<prefix>/<sha256>.chunk`.
-4. **Shared CAS Pool with PMBS**: When deployed alongside `podmesh-pmbs`, both engines share the identical 4 MB SHA-256 chunk format, enabling Zero-Transit backups.
+3. **4 MiB CAS Law (`LAW.md`)**: Every ingested file is split into up to 4 MiB chunks (`4,194,304` bytes), hashed with 256-bit BLAKE3, and written atomically via temp-file + `fsync` + `rename` under `/var/lib/meshfs/chunks/<prefix>/<blake3>`.
+4. **Shared CAS Pool with PMBS**: When deployed alongside `podmesh-pmbs`, both engines share the identical 4 MiB BLAKE3 chunk format, enabling Zero-Transit backups.
 
 ---
 
 ## 2. Step-by-Step AI Installation
 
-### 2.1 System Prerequisites (Debian 13 / Proxmox VE 9.x)
+### 2.0 Option A (Recommended on Debian 13 / Proxmox VE 9) — Signed APT Repository (`deb.xavdp.pro`)
+
+OpenPGP key fingerprint: `870B 1386 5A81 810E 1910 9668 A7DE 52F6 2814 551B`.
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://deb.xavdp.pro/keys/xavdp-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/xavdp.gpg > /dev/null
+sudo chmod 0644 /etc/apt/keyrings/xavdp.gpg
+printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/xavdp.gpg] https://deb.xavdp.pro/podmesh trixie-stable main' \
+  | sudo tee /etc/apt/sources.list.d/podmesh.list
+sudo apt update && sudo apt install -y podmesh-meshfs
+```
+
+### 2.1 System Prerequisites (Source Build on Debian 13 / Proxmox VE 9.x)
 
 ```bash
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq fuse3 curl jq ca-certificates python3
+apt-get install -y -qq fuse3 curl jq ca-certificates b3sum
 ```
 
 ### 2.2 Build & Install Binary

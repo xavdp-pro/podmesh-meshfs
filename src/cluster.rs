@@ -116,6 +116,25 @@ pub enum Action {
         #[serde(default)]
         firmware_blake3: String,
     },
+    /// Quorum-replicated MeshIAM user, group, or volume/folder/file ACL mutation (Lot 4).
+    IamMutate {
+        mutation: crate::iam::IamMutation,
+        at: String,
+    },
+    /// Quorum-replicated file deletion (used by 3-way offline sync & REST API).
+    DeleteFile {
+        volume: String,
+        path: String,
+        #[serde(default)]
+        expected_digest: Option<String>,
+    },
+    /// Quorum-replicated CAS-preconditioned delta manifest commit (Lot 5).
+    CommitDeltaFile {
+        volume: String,
+        inode: Inode,
+        #[serde(default)]
+        expected_digest: Option<String>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Command {
@@ -1199,6 +1218,68 @@ impl Machine {
                 }),
                 None => json!({"error": "nbd_lease_not_found"}),
             },
+            Action::IamMutate { mutation, at } => {
+                let updated = self.engine.iam.mutate(mutation.clone(), at).map_err(se)?;
+                json!({"ok": true, "iam": updated})
+            }
+            Action::DeleteFile {
+                volume,
+                path,
+                expected_digest,
+            } => {
+                let mut removed = false;
+                if let Some(v) = s.volumes.get_mut(volume) {
+                    let clean = path.trim_start_matches('/');
+                    let slashed = format!("/{}", clean);
+                    if let Some(exp) = expected_digest.as_deref() {
+                        let cur_dig = v
+                            .get_file(path)
+                            .or_else(|| v.get_file(clean))
+                            .or_else(|| v.get_file(&slashed))
+                            .map(|f| f.digest.as_str())
+                            .unwrap_or("");
+                        if cur_dig != exp {
+                            return Ok(json!({"error": "conflict_expected_digest_mismatch"}));
+                        }
+                    }
+                    if v.remove_file(path).is_some()
+                        || v.remove_file(clean).is_some()
+                        || v.remove_file(&slashed).is_some()
+                    {
+                        removed = true;
+                    }
+                }
+                json!({"ok": true, "deleted": removed})
+            }
+            Action::CommitDeltaFile {
+                volume,
+                inode,
+                expected_digest,
+            } => {
+                if let Err(e) = validate_layout(inode, &s.blobs) {
+                    return Ok(json!({"error": e.to_string()}));
+                }
+                let v = s.volumes.entry(volume.clone()).or_insert_with(|| {
+                    let mut v = Volume::new(volume);
+                    v.recompute_merkle();
+                    v
+                });
+                let clean = inode.path.trim_start_matches('/');
+                let slashed = format!("/{}", clean);
+                if let Some(exp) = expected_digest.as_deref() {
+                    let cur_dig = v
+                        .get_file(&inode.path)
+                        .or_else(|| v.get_file(clean))
+                        .or_else(|| v.get_file(&slashed))
+                        .map(|f| f.digest.as_str())
+                        .unwrap_or("");
+                    if cur_dig != exp {
+                        return Ok(json!({"error": "conflict_expected_digest_mismatch"}));
+                    }
+                }
+                v.insert_file(inode.clone());
+                json!({"ok": true, "file": inode})
+            }
         };
         s.seen.insert(c.id.clone(), (digest, result.clone()));
         s.seen_epochs.insert(c.id.clone(), c.epoch);

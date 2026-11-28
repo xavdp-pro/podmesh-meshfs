@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Pure-Userland macOS LaunchAgent (Zero Sudo, Zero Kext, SIP Enabled, APFS clonefile(2) CoW) -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>pro.xavdp.meshfs-node</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/meshfs</string>
+        <string>daemon</string>
+        <string>--port</string>
+        <string>7443</string>
+        <string>--data-dir</string>
+        <string>/Users/SHARED/MeshFS</string>
+        <string>--socket</string>
+        <string>/tmp/meshfs-macos.sock</string>
+        <string>--plugin-socket</string>
+        <string>/tmp/meshfs-docker-macos.sock</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/meshfs-node.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/meshfs-node.err.log</string>
+</dict>
+</plist>

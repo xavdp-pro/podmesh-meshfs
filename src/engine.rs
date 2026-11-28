@@ -183,6 +183,7 @@ pub struct MeshFSEngine {
     pub state: Arc<RwLock<EngineState>>,
     pub cluster: Arc<OnceLock<Arc<Cluster>>>,
     pub sentinel: Arc<SentinelEngine>,
+    pub iam: crate::iam::MeshIamEngine,
 }
 
 impl MeshFSEngine {
@@ -204,6 +205,7 @@ impl MeshFSEngine {
         };
 
         let sentinel = Arc::new(SentinelEngine::new());
+        let iam = crate::iam::MeshIamEngine::load_or_init(data_dir)?;
         let engine = Self {
             data_dir: data_dir.to_path_buf(),
             meta_dir,
@@ -213,6 +215,7 @@ impl MeshFSEngine {
             state: Arc::new(RwLock::new(initial_state)),
             cluster: Arc::new(OnceLock::new()),
             sentinel,
+            iam,
         };
 
         // Ensure state is persisted
@@ -222,18 +225,26 @@ impl MeshFSEngine {
 
     /// Generates standard initial state for a sovereign node.
     fn default_state(cluster_name: &str, port: u16) -> EngineState {
-        let hostname = match std::env::var("HOSTNAME") {
+        let hostname = match std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
             Ok(h) if !h.is_empty() => h,
             _ => {
-                let mut buf = [0u8; 64];
-                unsafe {
-                    if libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) == 0 {
-                        std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char)
-                            .to_string_lossy()
-                            .into_owned()
-                    } else {
-                        "meshfs-node".to_string()
+                #[cfg(unix)]
+                {
+                    let mut buf = [0u8; 64];
+                    unsafe {
+                        if libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) == 0
+                        {
+                            std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char)
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            "meshfs-node".to_string()
+                        }
                     }
+                }
+                #[cfg(not(unix))]
+                {
+                    "meshfs-win-node".to_string()
                 }
             }
         };
@@ -293,6 +304,7 @@ impl MeshFSEngine {
             file.sync_all()?;
         }
         fs::rename(tmp_file, &self.state_file)?;
+        #[cfg(unix)]
         File::open(&self.meta_dir)?.sync_all()?;
         Ok(())
     }
@@ -409,6 +421,8 @@ impl MeshFSEngine {
     }
 
     pub async fn run_universal_cas_gc(&self, grace_seconds: u64, dry_run: bool) -> GcReport {
+        // Enforce a mandatory 60-second safety floor so in-flight uploads/commits are never raced!
+        let effective_grace = grace_seconds.max(60);
         let mut referenced = std::collections::HashSet::new();
         {
             let state = self.state.read().await;
@@ -461,18 +475,38 @@ impl MeshFSEngine {
                                 .unwrap_or(u64::MAX);
 
                             if fname.contains(".tmp.") {
-                                if age_secs >= grace_seconds.max(60) && !dry_run {
+                                if age_secs >= effective_grace && !dry_run {
                                     let _ = fs::remove_file(&p);
                                 }
                                 continue;
                             }
 
                             scanned_chunks += 1;
-                            if referenced.contains(&fname) || age_secs < grace_seconds {
+                            if referenced.contains(&fname) || age_secs < effective_grace {
                                 retained_physical_bytes =
                                     retained_physical_bytes.saturating_add(file_len);
                             } else if !dry_run {
-                                if fs::remove_file(&p).is_ok() {
+                                // Re-verify under live state read lock right before unlinking!
+                                let state = self.state.read().await;
+                                let newly_referenced = state.volumes.values().any(|vol| {
+                                    vol.files.values().any(|inode| {
+                                        inode
+                                            .chunks
+                                            .iter()
+                                            .any(|c| ChunkStore::normalize_id(&c.id) == fname)
+                                    })
+                                }) || state.snapshots.iter().any(|snap| {
+                                    snap.files_tree.values().any(|inode| {
+                                        inode
+                                            .chunks
+                                            .iter()
+                                            .any(|c| ChunkStore::normalize_id(&c.id) == fname)
+                                    })
+                                });
+                                if newly_referenced {
+                                    retained_physical_bytes =
+                                        retained_physical_bytes.saturating_add(file_len);
+                                } else if fs::remove_file(&p).is_ok() {
                                     deleted_chunks += 1;
                                     reclaimed_bytes = reclaimed_bytes.saturating_add(file_len);
                                 } else {
@@ -1396,6 +1430,20 @@ impl MeshFSEngine {
 
     /// Confirmed Ransomware Response: discards the `<volume>__quarantine` CoW branch in O(1)
     /// and clears the Sentinel alert state while leaving canonical `<volume>` 100% intact.
+    pub async fn discard_quarantine_authorized(
+        &self,
+        volume: &str,
+        approval_token: Option<&str>,
+    ) -> io::Result<usize> {
+        if !self.sentinel.verify_approval_token(approval_token) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "fail-closed: valid dual-authorization approval_token required to discard quarantine branch",
+            ));
+        }
+        self.discard_quarantine(volume).await
+    }
+
     pub async fn discard_quarantine(&self, volume: &str) -> io::Result<usize> {
         let q_vol_name = SentinelEngine::quarantine_volume_name(volume);
         let discarded_count = {
@@ -1446,6 +1494,181 @@ impl MeshFSEngine {
         }
         c.namespace().await.map_err(|e| e.to_string())?;
         Ok(c.nodes().await)
+    }
+
+    /// Applies an IAM user, group, or ACL mutation through OpenRaft (if clustered) or locally.
+    pub async fn apply_iam_mutation(
+        &self,
+        mutation: crate::iam::IamMutation,
+    ) -> io::Result<crate::iam::IamStoreState> {
+        let now = Utc::now().to_rfc3339();
+        if let Some(c) = self.cluster.get() {
+            let val = c
+                .write(Action::IamMutate {
+                    mutation,
+                    at: now,
+                })
+                .await?;
+            if let Some(iam_val) = val.get("iam") {
+                return serde_json::from_value(iam_val.clone()).map_err(io::Error::other);
+            }
+            return Ok(self.iam.snapshot_state());
+        }
+        self.iam.mutate(mutation, &now)
+    }
+
+    /// Deletes a file from a volume (quorum-linearized when clustered), optionally guarded by `expected_digest`.
+    pub async fn delete_file(&self, volume: &str, path: &str) -> io::Result<bool> {
+        self.delete_file_cas(volume, path, None).await
+    }
+
+    pub async fn delete_file_cas(
+        &self,
+        volume: &str,
+        path: &str,
+        expected_digest: Option<&str>,
+    ) -> io::Result<bool> {
+        if let Some(c) = self.cluster.get() {
+            let val = c
+                .write(Action::DeleteFile {
+                    volume: volume.to_string(),
+                    path: path.to_string(),
+                    expected_digest: expected_digest.map(|s| s.to_string()),
+                })
+                .await?;
+            if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, err));
+            }
+            return Ok(val.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false));
+        }
+        let mut removed = false;
+        {
+            let mut st = self.state.write().await;
+            if let Some(v) = st.volumes.get_mut(volume) {
+                let clean = path.trim_start_matches('/');
+                let slashed = format!("/{}", clean);
+                if let Some(exp) = expected_digest {
+                    let cur_dig = v
+                        .get_file(path)
+                        .or_else(|| v.get_file(clean))
+                        .or_else(|| v.get_file(&slashed))
+                        .map(|f| f.digest.as_str())
+                        .unwrap_or("");
+                    if cur_dig != exp {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "conflict_expected_digest_mismatch",
+                        ));
+                    }
+                }
+                if v.remove_file(path).is_some()
+                    || v.remove_file(clean).is_some()
+                    || v.remove_file(&slashed).is_some()
+                {
+                    removed = true;
+                }
+            }
+        }
+        if removed {
+            self.persist_state().await?;
+        }
+        Ok(removed)
+    }
+
+    /// Commits a delta-uploaded file manifest after verifying every referenced `4 MiB` chunk exists in CAS.
+    pub async fn commit_delta_file(
+        &self,
+        volume: &str,
+        path: &str,
+        size: u64,
+        digest: &str,
+        chunks: Vec<ChunkRef>,
+        expected_digest: Option<&str>,
+    ) -> io::Result<Inode> {
+        let mut total = 0u64;
+        for c in &chunks {
+            if !self.chunk_store.chunk_path(&c.id).exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing CAS chunk '{}'", c.id),
+                ));
+            }
+            total = total.saturating_add(c.size as u64);
+        }
+        if total != size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("chunk sizes sum to {}, expected {}", total, size),
+            ));
+        }
+        let clean_path = path.trim_start_matches('/').to_string();
+        let inode = Inode {
+            revision: 0,
+            path: clean_path,
+            size,
+            digest: digest.to_string(),
+            chunks_count: chunks.len(),
+            chunks,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        if let Some(c) = self.cluster.get() {
+            let val = c
+                .write(Action::CommitDeltaFile {
+                    volume: volume.to_string(),
+                    inode: inode.clone(),
+                    expected_digest: expected_digest.map(|s| s.to_string()),
+                })
+                .await?;
+            if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, err));
+            }
+            return Ok(inode);
+        }
+        {
+            let mut st = self.state.write().await;
+            // Re-verify chunk existence INSIDE `state.write()` lock (which excludes GC's `state.read()`
+            // unlink block) so an unreferenced old chunk cannot be GC-unlinked right before publication!
+            for c in &inode.chunks {
+                if !self.chunk_store.chunk_path(&c.id).exists() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("missing CAS chunk '{}' under commit lock", c.id),
+                    ));
+                }
+            }
+            let vol = st
+                .volumes
+                .entry(volume.to_string())
+                .or_insert_with(|| Volume::new(volume));
+            if let Some(exp) = expected_digest {
+                let clean = inode.path.trim_start_matches('/');
+                let slashed = format!("/{}", clean);
+                let cur_dig = vol
+                    .get_file(&inode.path)
+                    .or_else(|| vol.get_file(clean))
+                    .or_else(|| vol.get_file(&slashed))
+                    .map(|f| f.digest.as_str())
+                    .unwrap_or("");
+                if cur_dig != exp {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "conflict_expected_digest_mismatch",
+                    ));
+                }
+            }
+            if let Some(max_b) = vol.max_bytes.filter(|&m| m > 0) {
+                let existing = vol.get_file(&inode.path).map(|f| f.size).unwrap_or(0);
+                if vol.total_bytes().saturating_sub(existing).saturating_add(size) > max_b {
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "volume quota exceeded",
+                    ));
+                }
+            }
+            vol.insert_file(inode.clone());
+        }
+        self.persist_state().await?;
+        Ok(inode)
     }
 }
 

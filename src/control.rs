@@ -6,10 +6,15 @@ use crate::engine::MeshFSEngine;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixListener;
-use tracing::{debug, error, info, warn};
+#[cfg(unix)]
+use tracing::{debug, info};
+use tracing::{error, warn};
 
 /// Control request sent over Unix Domain Socket or HTTP diagnostic endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +165,7 @@ impl MeshFSEngine {
 }
 
 /// Spawns the background Unix Domain Socket listener.
+#[cfg(unix)]
 pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) -> std::io::Result<()> {
     if let Some(parent) = socket_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -300,6 +306,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
 }
 
 /// Helper client to query a local MeshFS Unix Domain Socket.
+#[cfg(unix)]
 pub async fn query_control_socket(socket_path: &Path, req: &ControlRequest) -> Result<String, String> {
     use tokio::net::UnixStream;
     let mut stream = UnixStream::connect(socket_path)
@@ -319,7 +326,17 @@ pub async fn query_control_socket(socket_path: &Path, req: &ControlRequest) -> R
     Ok(response.trim().to_string())
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+pub async fn start_control_socket(_engine: MeshFSEngine, _socket_path: PathBuf) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn query_control_socket(_socket_path: &Path, _req: &ControlRequest) -> Result<String, String> {
+    Err("Unix control socket unavailable on Windows; use HTTP --remote http://127.0.0.1:7443".to_string())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

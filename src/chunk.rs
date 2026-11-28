@@ -111,8 +111,11 @@ impl ChunkStore {
         }
 
         fs::rename(tmp_file, &target_file)?;
-        File::open(target_file.parent().expect("chunk parent"))?.sync_all()?;
-        File::open(&self.chunks_dir)?.sync_all()?;
+        #[cfg(unix)]
+        {
+            File::open(target_file.parent().expect("chunk parent"))?.sync_all()?;
+            File::open(&self.chunks_dir)?.sync_all()?;
+        }
         Ok(())
     }
 

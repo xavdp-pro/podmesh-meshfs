@@ -366,6 +366,18 @@ impl NbdVolume {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn atomic_exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
+        let tmp = a.with_extension("swap.tmp");
+        let _ = fs::remove_file(&tmp);
+        fs::rename(a, &tmp)?;
+        if let Err(e) = fs::rename(b, a) {
+            let _ = fs::rename(&tmp, a);
+            return Err(e);
+        }
+        fs::rename(&tmp, b)
+    }
+
     /// Initializes a new crash-consistent NBD volume on disk (`NOCOW` active backing file inside a Btrfs subvolume + dual-slot journal).
     pub fn create(
         data_dir: &Path,

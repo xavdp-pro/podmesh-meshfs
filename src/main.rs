@@ -4,9 +4,13 @@
 
 use clap::Parser;
 use meshfs::cli::{
-    Cli, Commands, NbdSubcommand, QuotaSubcommand, SentinelSubcommand, VolumeSubcommand,
+    AclSubcommand, Cli, Commands, IamSubcommand, OfflineSubcommand, QuotaSubcommand,
+    SentinelSubcommand, VolumeSubcommand,
 };
+#[cfg(unix)]
+use meshfs::cli::NbdSubcommand;
 use meshfs::control::{query_control_socket, start_control_socket, ControlRequest};
+#[cfg(unix)]
 use meshfs::docker_plugin::start_docker_volume_plugin;
 use meshfs::engine::MeshFSEngine;
 use meshfs::server::create_router;
@@ -33,6 +37,7 @@ async fn main() -> ExitCode {
         .init();
 
     match args.command {
+        #[cfg(target_os = "linux")]
         Commands::Mount(m) => {
             return match std::thread::spawn(move || meshfs::fuse::mount(m.peer, m.volume, &m.mountpoint))
                 .join()
@@ -43,6 +48,11 @@ async fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Commands::Mount(_m) => {
+            error!("Kernel FUSE mount is Linux-specific; use podmesh-mount.exe (WinFsp Z:\\) on Windows or podmesh-macos-mount on macOS");
+            return ExitCode::FAILURE;
         }
         Commands::Daemon(d) => {
             info!(
@@ -91,6 +101,7 @@ async fn main() -> ExitCode {
             }
 
             // Start native Podman/Docker Volume Plugin listener (`/run/docker/plugins/meshfs.sock`)
+            #[cfg(unix)]
             if let Err(e) = start_docker_volume_plugin(engine.clone(), d.plugin_socket.clone()).await {
                 error!(path = %d.plugin_socket.display(), "Impossible d'initialiser le plugin volume Podman/Docker: {}", e);
             } else {
@@ -129,7 +140,7 @@ async fn main() -> ExitCode {
             }
 
             // Fallback to HTTP
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let url = format!("{}/api/v1/meshfs/status", p.remote.trim_end_matches('/'));
             match client.get(&url).send().await {
                 Ok(resp) => {
@@ -165,7 +176,7 @@ async fn main() -> ExitCode {
             }
 
             // Fallback to HTTP
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let mut url = format!(
                 "{}/api/v1/meshfs/diagnostics?deep={}",
                 ins.remote.trim_end_matches('/'),
@@ -204,7 +215,7 @@ async fn main() -> ExitCode {
             }
 
             // Fallback to HTTP
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let url = format!("{}/api/v1/meshfs/status", s.remote.trim_end_matches('/'));
             match client.get(&url).send().await {
                 Ok(resp) => match resp.text().await {
@@ -222,7 +233,7 @@ async fn main() -> ExitCode {
         }
 
         Commands::Join(j) => {
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let url = format!(
                 "{}/api/v1/meshfs/nodes/join",
                 j.remote.trim_end_matches('/')
@@ -248,7 +259,7 @@ async fn main() -> ExitCode {
         }
 
         Commands::Snapshot(sn) => {
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let url = format!(
                 "{}/api/v1/meshfs/snapshots",
                 sn.remote.trim_end_matches('/')
@@ -275,7 +286,7 @@ async fn main() -> ExitCode {
 
         Commands::Volume(v) => match v.action {
             VolumeSubcommand::List { remote } => {
-                let client = reqwest::Client::new();
+                let client = build_cli_http_client();
                 let url = format!("{}/api/v1/meshfs/volumes", remote.trim_end_matches('/'));
                 match client.get(&url).send().await {
                     Ok(resp) => match resp.text().await {
@@ -292,7 +303,7 @@ async fn main() -> ExitCode {
                 }
             }
             VolumeSubcommand::Create { name, remote } => {
-                let client = reqwest::Client::new();
+                let client = build_cli_http_client();
                 let url = format!("{}/api/v1/meshfs/volumes", remote.trim_end_matches('/'));
                 let payload = serde_json::json!({ "name": name });
                 match client.post(&url).json(&payload).send().await {
@@ -319,7 +330,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let response = client
                 .post(format!(
                     "{}/api/v1/meshfs/files/stream",
@@ -347,7 +358,7 @@ async fn main() -> ExitCode {
         }
 
         Commands::Get(g) => {
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let url = format!(
                 "{}/api/v1/meshfs/files/download?volume={}&path={}",
                 g.remote.trim_end_matches('/'),
@@ -420,7 +431,9 @@ async fn main() -> ExitCode {
             }
             drop(output);
             if let (Some(tmp), Some(path)) = (temporary, g.output) {
-                if let Err(e) = fs::File::open(&tmp)
+                if let Err(e) = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&tmp)
                     .and_then(|f| f.sync_all())
                     .and_then(|_| fs::rename(&tmp, &path))
                 {
@@ -446,7 +459,7 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             let url = format!("{}/api/v1/meshfs/gc", gc.remote.trim_end_matches('/'));
             match client
                 .post(&url)
@@ -524,7 +537,7 @@ async fn main() -> ExitCode {
         },
 
         Commands::Sentinel(s) => {
-            let client = reqwest::Client::new();
+            let client = build_cli_http_client();
             match s.action {
                 SentinelSubcommand::Status { volume, remote } => {
                     let url = format!(
@@ -637,6 +650,13 @@ async fn main() -> ExitCode {
             }
         }
 
+        #[cfg(not(unix))]
+        Commands::Nbd(_nbd_cmd) => {
+            eprintln!("nbd+unix:// is Unix-specific; on Windows use podmesh-iscsi.exe --backing-file <path>");
+            return ExitCode::FAILURE;
+        }
+
+        #[cfg(unix)]
         Commands::Nbd(nbd_cmd) => match nbd_cmd.action {
             NbdSubcommand::Create {
                 volume,
@@ -1092,23 +1112,333 @@ async fn main() -> ExitCode {
                 }
             }
         },
+
+        Commands::Iam(iam_cmd) => {
+            let client = build_cli_http_client();
+            match iam_cmd.action {
+                IamSubcommand::List { remote } => {
+                    let url = format!("{}/api/v1/meshfs/iam/state", remote.trim_end_matches('/'));
+                    match client.get(&url).send().await {
+                        Ok(r) => {
+                            println!("{}", r.text().await.unwrap_or_default());
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(e) => {
+                            eprintln!("IAM list failed: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                IamSubcommand::GroupAdd {
+                    group_id,
+                    description,
+                    external_mapping,
+                    remote,
+                } => {
+                    let m = meshfs::iam::IamMutation::UpsertGroup {
+                        group_id,
+                        description,
+                        external_mapping,
+                    };
+                    return post_iam_mutation(&client, &remote, &m).await;
+                }
+                IamSubcommand::GroupDel { group_id, remote } => {
+                    let m = meshfs::iam::IamMutation::DeleteGroup { group_id };
+                    return post_iam_mutation(&client, &remote, &m).await;
+                }
+                IamSubcommand::UserAdd {
+                    user_id,
+                    groups,
+                    access_key,
+                    secret,
+                    remote,
+                } => {
+                    let ak = access_key.unwrap_or_else(|| format!("AKIA{}", user_id.to_uppercase()));
+                    let raw_secret = secret.unwrap_or_else(|| {
+                        let seed = format!(
+                            "meshfs-iam-user:{}:{}",
+                            user_id,
+                            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+                        );
+                        blake3::hash(seed.as_bytes()).to_hex()[0..32].to_string()
+                    });
+                    let secret_blake3 = meshfs::iam::hash_user_secret(&user_id, &raw_secret);
+                    let grp_vec: Vec<String> = groups
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let m = meshfs::iam::IamMutation::UpsertUser {
+                        user_id: user_id.clone(),
+                        display_name: user_id.clone(),
+                        access_key: ak.clone(),
+                        secret_blake3,
+                        groups: grp_vec.clone(),
+                        external_subject: None,
+                    };
+                    let url = format!("{}/api/v1/meshfs/iam/mutate", remote.trim_end_matches('/'));
+                    match client.post(&url).json(&m).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": true,
+                                    "user_id": user_id,
+                                    "groups": grp_vec,
+                                    "access_key": ak,
+                                    "secret_key": raw_secret,
+                                    "bearer_token": format!("{}:{}", ak, raw_secret),
+                                }))
+                                .unwrap()
+                            );
+                            return ExitCode::SUCCESS;
+                        }
+                        Ok(r) => {
+                            eprintln!("IAM user-add error: {}", r.text().await.unwrap_or_default());
+                            return ExitCode::FAILURE;
+                        }
+                        Err(e) => {
+                            eprintln!("IAM user-add failed: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                IamSubcommand::UserDel { user_id, remote } => {
+                    let m = meshfs::iam::IamMutation::DeleteUser { user_id };
+                    return post_iam_mutation(&client, &remote, &m).await;
+                }
+            }
+        }
+
+        Commands::Acl(acl_cmd) => {
+            let client = build_cli_http_client();
+            match acl_cmd.action {
+                AclSubcommand::Enable { volume, remote } => {
+                    let m = meshfs::iam::IamMutation::SetAclEnabled {
+                        volume,
+                        enabled: true,
+                    };
+                    return post_iam_mutation(&client, &remote, &m).await;
+                }
+                AclSubcommand::Disable { volume, remote } => {
+                    let m = meshfs::iam::IamMutation::SetAclEnabled {
+                        volume,
+                        enabled: false,
+                    };
+                    return post_iam_mutation(&client, &remote, &m).await;
+                }
+                AclSubcommand::Set {
+                    volume,
+                    path,
+                    subject,
+                    permission,
+                    remote,
+                } => {
+                    let perm = match meshfs::iam::AclPermission::parse_str(&permission) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("ERROR: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let m = meshfs::iam::IamMutation::SetAclRule {
+                        volume,
+                        path,
+                        subject,
+                        permission: perm,
+                    };
+                    return post_iam_mutation(&client, &remote, &m).await;
+                }
+                AclSubcommand::Remove {
+                    volume,
+                    path,
+                    subject,
+                    remote,
+                } => {
+                    let m = meshfs::iam::IamMutation::RemoveAclRule {
+                        volume,
+                        path,
+                        subject,
+                    };
+                    return post_iam_mutation(&client, &remote, &m).await;
+                }
+                AclSubcommand::Check {
+                    volume,
+                    path,
+                    principal,
+                    op,
+                    remote,
+                } => {
+                    let access_op = match op.trim().to_ascii_lowercase().as_str() {
+                        "read" | "r" => meshfs::iam::AccessOp::Read,
+                        "create" | "create_new" | "append" => meshfs::iam::AccessOp::CreateNew,
+                        "write" | "overwrite" | "rw" => meshfs::iam::AccessOp::Overwrite,
+                        "delete" | "del" => meshfs::iam::AccessOp::Delete,
+                        "admin" | "manage_acl" => meshfs::iam::AccessOp::ManageAcl,
+                        other => {
+                            eprintln!("Unknown op '{}' (expected: read, create_new, overwrite, delete)", other);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let url = format!("{}/api/v1/meshfs/iam/check", remote.trim_end_matches('/'));
+                    match client
+                        .post(&url)
+                        .json(&serde_json::json!({
+                            "volume": volume,
+                            "path": path,
+                            "principal_id": principal,
+                            "op": access_op,
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => {
+                            println!("{}", r.text().await.unwrap_or_default());
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(e) => {
+                            eprintln!("ACL check failed: {}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+        }
+
+        Commands::Offline(off_cmd) => match off_cmd.action {
+            OfflineSubcommand::Pin {
+                volume,
+                prefix,
+                workspace,
+                remote,
+                node_label,
+                auth_token,
+            } => match meshfs::offline::pin_folder_offline(
+                &workspace,
+                &remote,
+                &volume,
+                &prefix,
+                &node_label,
+                auth_token.as_deref(),
+            )
+            .await
+            {
+                Ok(m) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "volume": m.volume,
+                            "prefix": m.prefix,
+                            "workspace": workspace.display().to_string(),
+                            "pinned_files_count": m.base_files.len(),
+                            "node_label": m.node_label,
+                        }))
+                        .unwrap()
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("offline pin error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+            OfflineSubcommand::Status { workspace } => {
+                match meshfs::offline::offline_workspace_status(&workspace) {
+                    Ok(rep) => {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("offline status error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            OfflineSubcommand::Sync {
+                workspace,
+                remote,
+                auth_token,
+            } => match meshfs::offline::sync_offline_workspace(
+                &workspace,
+                remote.as_deref(),
+                auth_token.as_deref(),
+            )
+            .await
+            {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("offline sync error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+        },
     }
 
     ExitCode::SUCCESS
 }
 
-/// Automatically detects existing Unix control socket if not explicitly specified.
-fn resolve_socket(custom: Option<&Path>) -> Option<std::path::PathBuf> {
-    if let Some(p) = custom {
-        return Some(p.to_path_buf());
-    }
-    for candidate in ["/run/shaper/meshfs.sock", "/var/lib/meshfs/meshfs.sock"] {
-        let p = Path::new(candidate);
-        if p.exists() {
-            return Some(p.to_path_buf());
+fn build_cli_http_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(tok) = std::env::var("MESHFS_AUTH_TOKEN").or_else(|_| std::env::var("MESHFS_ADMIN_TOKEN")) {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            if let Ok(hv) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", tok)) {
+                headers.insert(reqwest::header::AUTHORIZATION, hv);
+            }
         }
     }
-    None
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::default())
+}
+
+async fn post_iam_mutation(
+    client: &reqwest::Client,
+    remote: &str,
+    m: &meshfs::iam::IamMutation,
+) -> ExitCode {
+    let url = format!("{}/api/v1/meshfs/iam/mutate", remote.trim_end_matches('/'));
+    match client.post(&url).json(m).send().await {
+        Ok(r) if r.status().is_success() => {
+            println!("{}", r.text().await.unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Ok(r) => {
+            eprintln!("IAM mutation error: {}", r.text().await.unwrap_or_default());
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("IAM mutation failed: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Automatically detects existing Unix control socket if not explicitly specified.
+fn resolve_socket(custom: Option<&Path>) -> Option<std::path::PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = custom;
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(p) = custom {
+            return Some(p.to_path_buf());
+        }
+        for candidate in ["/run/shaper/meshfs.sock", "/var/lib/meshfs/meshfs.sock"] {
+            let p = Path::new(candidate);
+            if p.exists() {
+                return Some(p.to_path_buf());
+            }
+        }
+        None
+    }
 }
 
 fn urlencoding(s: &str) -> String {

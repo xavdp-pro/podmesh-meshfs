@@ -15,6 +15,22 @@
 
 ---
 
+## Signed Debian 13 (Trixie) APT Installation (`deb.xavdp.pro`)
+
+Install `podmesh-meshfs` directly from our OpenPGP-signed APT repository (`870B 1386 5A81 810E 1910 9668 A7DE 52F6 2814 551B`):
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://deb.xavdp.pro/keys/xavdp-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/xavdp.gpg > /dev/null
+sudo chmod 0644 /etc/apt/keyrings/xavdp.gpg
+printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/xavdp.gpg] https://deb.xavdp.pro/podmesh trixie-stable main' \
+  | sudo tee /etc/apt/sources.list.d/podmesh.list
+sudo apt update && sudo apt install -y podmesh-meshfs
+```
+
+---
+
 ## Overview
 
 `podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Transitioning from the experimental v2.5.3 demonstrator to **v2.5.3 universal multi-storage architecture**, it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
@@ -50,7 +66,7 @@
                                     v
 +-----------------------------------------------------------------------+
 |             Canonical 4 MB BLAKE3 CAS Pool & Merkle Store            |
-|          /var/lib/meshfs/chunks/<sha256>.chunk & meta/<root>.json     |
+|          /var/lib/meshfs/chunks/<prefix>/<blake3> & meta/<root>.json  |
 +-----------------------------------------------------------------------+
 ```
 
@@ -160,4 +176,4 @@ The MeshFS daemon exposes a JSON REST API consumed by `podmesh`, [`podmesh-pve-p
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE) for details.
+Licensed under the GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for details.

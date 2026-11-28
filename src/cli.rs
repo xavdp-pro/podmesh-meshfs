@@ -13,7 +13,7 @@ pub const DEFAULT_SOCKET: &str = "/var/lib/meshfs/meshfs.sock";
 #[command(
     name = "meshfs",
     author = "Xavier DP <xavier@xavdp.pro>",
-    version = "2.5.3",
+    version = "2.5.4",
     about = "MeshFS — Ultra-lightweight Sovereign Distributed Filesystem for PodMesh & Proxmox VE",
     long_about = "MeshFS operates autonomously from 1 node to N nodes with zero Ceph dependencies.\nSplits files into immutable 4MB CAS SHA-256 chunks, manages Merkle trees and provides instant CoW snapshots."
 )]
@@ -64,6 +64,12 @@ pub enum Commands {
     Sentinel(SentinelCommand),
     /// Crash-Consistent NBD Block Engine for KVM/QEMU volumes (nbd+unix://)
     Nbd(NbdCommand),
+    /// Sovereign Quorum-Replicated Users & Groups Directory (MeshIAM)
+    Iam(IamCommand),
+    /// Volume, Folder & File ACL Management (ACL-free by default!)
+    Acl(AclCommand),
+    /// 15-Day Disconnected Workspace Pinning & 3-Way Merkle Reconciliation
+    Offline(OfflineCommand),
 }
 
 #[derive(Args, Debug)]
@@ -477,4 +483,143 @@ pub struct MountArgs {
     #[arg(long)]
     pub volume: String,
     pub mountpoint: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct IamCommand {
+    #[command(subcommand)]
+    pub action: IamSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum IamSubcommand {
+    /// Create or update a group (with optional AD LDAP DN / OIDC group mapping)
+    GroupAdd {
+        group_id: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        external_mapping: Option<String>,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Delete a group
+    GroupDel {
+        group_id: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Add or update a user and assign comma-separated groups
+    UserAdd {
+        user_id: String,
+        #[arg(long, default_value = "")]
+        groups: String,
+        #[arg(long)]
+        access_key: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Delete a user
+    UserDel {
+        user_id: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Show current MeshIAM directory & volume ACL policies
+    List {
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct AclCommand {
+    #[command(subcommand)]
+    pub action: AclSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AclSubcommand {
+    /// Enable ACL enforcement on a volume (off by default!)
+    Enable {
+        volume: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Disable ACL enforcement on a volume (returns share to default open mode)
+    Disable {
+        volume: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Set a folder or file ACL rule (e.g. `meshfs acl set entreprise /Compta group:compta rw`)
+    Set {
+        volume: String,
+        path: String,
+        subject: String,
+        /// Permission: deny, r, append, rw, admin
+        permission: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Remove an ACL rule
+    Remove {
+        volume: String,
+        path: String,
+        subject: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+    /// Simulate/verify effective permission for a user on a path
+    Check {
+        volume: String,
+        path: String,
+        principal: String,
+        /// Operation: read, create_new, overwrite, delete, manage_acl
+        #[arg(default_value = "read")]
+        op: String,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct OfflineCommand {
+    #[command(subcommand)]
+    pub action: OfflineSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OfflineSubcommand {
+    /// Selectively pin a volume folder into a local disconnected workspace
+    Pin {
+        volume: String,
+        #[arg(default_value = "/")]
+        prefix: String,
+        #[arg(short, long)]
+        workspace: PathBuf,
+        #[arg(short, long, default_value = "http://127.0.0.1:7443")]
+        remote: String,
+        #[arg(long, default_value = "nomad-node")]
+        node_label: String,
+        #[arg(long, env = "MESHFS_AUTH_TOKEN")]
+        auth_token: Option<String>,
+    },
+    /// Inspect offline modifications with zero network connectivity
+    Status {
+        #[arg(short, long)]
+        workspace: PathBuf,
+    },
+    /// Reconcile disconnected workspace with cluster via 3-way Merkle digests & delta 4 MiB chunks
+    Sync {
+        #[arg(short, long)]
+        workspace: PathBuf,
+        #[arg(short, long)]
+        remote: Option<String>,
+        /// Optional `<access_key>:<secret>` Bearer credential when syncing to an ACL-enabled share
+        #[arg(long, env = "MESHFS_AUTH_TOKEN")]
+        auth_token: Option<String>,
+    },
 }

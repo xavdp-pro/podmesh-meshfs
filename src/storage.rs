@@ -2,8 +2,10 @@
 //! Detects underlying backends (ZFS, Btrfs, LVM Thin, POSIX) and executes zero-copy
 //! Copy-on-Write clones via the Linux kernel `FICLONE` ioctl where supported.
 
+#[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -77,59 +79,65 @@ impl StorageDriver {
         let mut backend_type = "posix-dir".to_string();
         let mut features = BackendFeatures::default();
 
-        // 1. Check ZFS via zfs list
-        if let Ok(output) = Command::new("zfs")
-            .args(["list", "-H", "-o", "name,mountpoint,compression", &path_str])
-            .output()
+        #[cfg(unix)]
         {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let parts: Vec<&str> = stdout.trim().split_whitespace().collect();
-                if !parts.is_empty() {
-                    backend_type = "zfs".to_string();
-                    let dataset = parts[0].to_string();
-                    let zpool = dataset.split('/').next().unwrap_or("").to_string();
-                    let compression = parts.get(2).map(|s| s.to_string()).unwrap_or_else(|| "on".to_string());
-
-                    features.cow_support = true;
-                    features.zfs_dataset = Some(dataset);
-                    features.zpool = Some(zpool);
-                    features.zfs_compression = Some(compression);
-                }
-            }
-        }
-
-        // 2. Check Btrfs via btrfs subvolume show
-        if backend_type == "posix-dir" {
-            if let Ok(output) = Command::new("btrfs")
-                .args(["subvolume", "show", &path_str])
+            // 1. Check ZFS via zfs list
+            if let Ok(output) = Command::new("zfs")
+                .args(["list", "-H", "-o", "name,mountpoint,compression", &path_str])
                 .output()
             {
                 if output.status.success() {
                     let stdout = String::from_utf8_lossy(&output.stdout);
-                    if stdout.contains("Subvolume ID") || stdout.contains("Name:") {
-                        backend_type = "btrfs".to_string();
-                        features.reflink_support = true;
+                    let parts: Vec<&str> = stdout.trim().split_whitespace().collect();
+                    if !parts.is_empty() {
+                        backend_type = "zfs".to_string();
+                        let dataset = parts[0].to_string();
+                        let zpool = dataset.split('/').next().unwrap_or("").to_string();
+                        let compression = parts
+                            .get(2)
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "on".to_string());
+
                         features.cow_support = true;
+                        features.zfs_dataset = Some(dataset);
+                        features.zpool = Some(zpool);
+                        features.zfs_compression = Some(compression);
                     }
                 }
             }
-        }
 
-        // 3. Check LVM Thin pool
-        if backend_type == "posix-dir" {
-            if let Ok(output) = Command::new("lvs")
-                .args(["--noheadings", "-o", "lv_name,vg_name,lv_attr"])
-                .output()
-            {
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    for line in stdout.lines() {
-                        let fields: Vec<&str> = line.split_whitespace().collect();
-                        if let Some(attr) = fields.last() {
-                            if attr.starts_with('t') {
-                                features.lvm_thin_pool = true;
-                                break;
+            // 2. Check Btrfs via btrfs subvolume show
+            if backend_type == "posix-dir" {
+                if let Ok(output) = Command::new("btrfs")
+                    .args(["subvolume", "show", &path_str])
+                    .output()
+                {
+                    if output.status.success() {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        if stdout.contains("Subvolume ID") || stdout.contains("Name:") {
+                            backend_type = "btrfs".to_string();
+                            features.reflink_support = true;
+                            features.cow_support = true;
+                        }
+                    }
+                }
+            }
+
+            // 3. Check LVM Thin pool
+            if backend_type == "posix-dir" {
+                if let Ok(output) = Command::new("lvs")
+                    .args(["--noheadings", "-o", "lv_name,vg_name,lv_attr"])
+                    .output()
+                {
+                    if output.status.success() {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        for line in stdout.lines() {
+                            let fields: Vec<&str> = line.split_whitespace().collect();
+                            if let Some(attr) = fields.last() {
+                                if attr.starts_with('t') {
+                                    features.lvm_thin_pool = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -137,7 +145,19 @@ impl StorageDriver {
             }
         }
 
-        // 4. Query disk statistics via statvfs
+        // 4. Platform-native APFS (macOS) / NTFS (Windows) detection
+        #[cfg(target_os = "macos")]
+        if backend_type == "posix-dir" {
+            backend_type = "apfs".to_string();
+            features.reflink_support = true;
+            features.cow_support = true;
+        }
+        #[cfg(windows)]
+        if backend_type == "posix-dir" {
+            backend_type = "ntfs-win32".to_string();
+        }
+
+        // 5. Query disk statistics via statvfs / GetDiskFreeSpaceExW
         let (total, used, free, pct) = Self::statvfs(dir_path);
 
         BackendInfo {
@@ -151,7 +171,8 @@ impl StorageDriver {
         }
     }
 
-    /// Queries filesystem metrics via libc::statvfs.
+    /// Queries filesystem metrics via libc::statvfs on Unix.
+    #[cfg(unix)]
     pub fn statvfs(path: &Path) -> (u64, u64, u64, f64) {
         use std::ffi::CString;
         use std::mem::MaybeUninit;
@@ -176,6 +197,45 @@ impl StorageDriver {
                 0.0
             };
             (total, used, free, pct)
+        } else {
+            (0, 0, 0, 0.0)
+        }
+    }
+
+    /// Queries filesystem metrics via Win32 `GetDiskFreeSpaceExW` on Windows.
+    #[cfg(windows)]
+    pub fn statvfs(path: &Path) -> (u64, u64, u64, f64) {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+        let _ = std::fs::create_dir_all(path);
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut avail,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        if ok != 0 {
+            let used = total.saturating_sub(avail);
+            let pct = if total > 0 {
+                ((used as f64 / total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            (total, used, avail, pct)
         } else {
             (0, 0, 0, 0.0)
         }
@@ -210,13 +270,48 @@ impl StorageDriver {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Performs a zero-copy APFS Copy-on-Write clone via `clonefile(2)` on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn clone_file(src: &Path, dest: &Path) -> io::Result<()> {
+        let _ = Self::clone_file_with_status(src, dest)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn clone_file_with_status(src: &Path, dest: &Path) -> io::Result<bool> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        extern "C" {
+            fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+        }
+        let src_meta = std::fs::metadata(src)?;
+        if let Ok(dst_meta) = std::fs::symlink_metadata(dest) {
+            if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+                return Ok(true);
+            }
+            let _ = std::fs::remove_file(dest);
+        }
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dest.as_os_str().as_bytes()),
+        ) {
+            let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                return Ok(true);
+            }
+        }
+        std::fs::copy(src, dest)?;
+        Ok(false)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub fn clone_file(src: &Path, dest: &Path) -> io::Result<()> {
         std::fs::copy(src, dest)?;
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub fn clone_file_with_status(src: &Path, dest: &Path) -> io::Result<bool> {
         std::fs::copy(src, dest)?;
         Ok(false)

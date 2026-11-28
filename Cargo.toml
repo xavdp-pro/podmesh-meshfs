@@ -1,6 +1,6 @@
 [package]
 name = "meshfs"
-version = "2.5.3"
+version = "2.5.4"
 edition = "2021"
 authors = ["Xavier DP <xavier@xavdp.pro>", "PodMesh Team"]
 description = "High-performance distributed CAS filesystem and storage engine for PodMesh & Proxmox VE"
@@ -28,4 +28,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 base64 = "0.22"
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "=0.16.0", default-features = false, features = ["abi-7-31"] }
