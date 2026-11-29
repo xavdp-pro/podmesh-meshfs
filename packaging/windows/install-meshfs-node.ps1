@@ -1,5 +1,5 @@
 ﻿# SPDX-License-Identifier: AGPL-3.0-or-later
-# PodMesh MeshFS v2.5.4 — Turnkey Native Windows Storage Node Installer (`meshfs.exe` + `meshfs-s3.exe`)
+# PodMesh MeshFS v2.5.6 — Turnkey Native Windows Storage Node Installer (`meshfs.exe` + `meshfs-s3.exe`)
 # Installs userland/service storage daemons on 1..N Windows 11 / Windows Server workstations with zero VM/WSL2 overhead.
 
 param(
@@ -26,7 +26,7 @@ foreach ($bin in @("meshfs.exe", "meshfs-s3.exe", "podmesh-iscsi.exe")) {
     }
 }
 
-Write-Host "[PodMesh] Configuring MeshFS v2.5.4 native Windows node in $DataDir ..."
+Write-Host "[PodMesh] Configuring MeshFS v2.5.6 native Windows node in $DataDir ..."
 
 # Configure Private/Domain Windows Defender Firewall rules (restricted off Public Wi-Fi)
 New-NetFirewallRule -DisplayName "PodMesh MeshFS Node ($MeshPort)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $MeshPort -Profile Domain,Private -ErrorAction SilentlyContinue | Out-Null
