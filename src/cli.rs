@@ -218,7 +218,7 @@ pub enum NbdSubcommand {
         firmware_file: Option<PathBuf>,
         #[arg(long, default_value = "http://127.0.0.1:7443")]
         cluster_url: String,
-        /// Comma-separated standby MeshFS HTTP URLs (e.g. http://10.200.2.254:7443,http://10.200.3.254:7443)
+        /// Comma-separated standby MeshFS HTTP URLs (e.g. http://198.51.100.10:7443,http://203.0.113.10:7443)
         #[arg(long, default_value = "")]
         peer_urls: String,
         #[arg(short, long, default_value = DEFAULT_DATA_DIR)]

@@ -12,7 +12,7 @@ use std::process::Command;
 
 // Linux FICLONE ioctl code: _IOW(0x94, 9, int) = 0x40049409
 #[cfg(target_os = "linux")]
-const FICLONE: libc::c_ulong = 0x40049409;
+const FICLONE: libc::Ioctl = 0x40049409u32 as libc::Ioctl;
 
 /// Storage backend disk metrics.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]

@@ -95,9 +95,9 @@ const EPOCH_BUNDLE_MAGIC: &[u8; 8] = b"MFNBDE01";
 
 // Linux ioctl / fallocate constants for NOCOW and hole punching
 #[cfg(target_os = "linux")]
-const FS_IOC_GETFLAGS: libc::c_ulong = 0x80086601;
+const FS_IOC_GETFLAGS: libc::Ioctl = 0x80086601u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
-const FS_IOC_SETFLAGS: libc::c_ulong = 0x40086602;
+const FS_IOC_SETFLAGS: libc::Ioctl = 0x40086602u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
 const FS_NOCOW_FL: libc::c_long = 0x00800000;
 
@@ -351,7 +351,8 @@ impl NbdVolume {
         let cb = CString::new(b.as_os_str().as_bytes())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let rc = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 ca.as_ptr(),
                 libc::AT_FDCWD,
