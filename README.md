@@ -1,8 +1,8 @@
-# podmesh-meshfs (v2.5.3)
+# podmesh-meshfs (v2.5.4)
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
-> **Universal Multi-Platform (Proxmox VE + TrueNAS + Synology + Windows + Podman) 4 MB Content-Addressable & Distributed Storage Engine.**  
-> *Sovereign alternative to CephFS: atomic chunk reception, FastCDC / BLAKE3, Merkle Copy-on-Write snapshots, FUSE POSIX mounting, and WireGuard Dual-Hub P2P replication without Single Point of Failure (SPOF).*
+> **Universal Multi-Platform (Linux + Windows + macOS + Proxmox VE + Kubernetes CSI + iSCSI + TrueNAS + Synology + Podman) 4 MiB Content-Addressable & Distributed Storage Engine.**  
+> *Sovereign alternative to CephFS: atomic chunk reception, FastCDC / BLAKE3, 64 KiB NBD & RFC 3720 iSCSI block disks, Merkle Copy-on-Write snapshots, ACL-free default MeshIAM, 15-day offline Merkle catch-up, and WireGuard Dual-Hub P2P replication without Single Point of Failure (SPOF).*
 
 ---
 
@@ -44,7 +44,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 - **Dual Execution Modes**:
   1. **Native Rust Daemon (`meshfs`)**: High-performance Rust binary (< 8 MB RAM) providing a FUSE POSIX filesystem (`fuser`), OpenRaft consensus (`openraft` + `rusqlite`), kernel `FICLONE` zero-copy reflinks, Unix Domain Socket IPC, and an HTTP REST API on port `7443`.
   2. **Pure Peer-to-Peer Engine (`bin/meshfs-p2p`)**: Zero-central-server P2P chunk replication over mutually authenticated WireGuard Dual-Hub mesh topology without SPOF.
-- **Native Proxmox VE & PMBS Integration**: Pairs seamlessly with [`podmesh-pve-plugin`](https://github.com/xavdp-pro/podmesh-pve-plugin) for shared KVM/LXC storage and with PodMesh Backup Server (PMBS) for zero-rechunking incremental backups.
+- **Native Ecosystem Integrations**: Pairs seamlessly with [`podmesh-meshfs-s3`](https://github.com/xavdp-pro/podmesh-meshfs-s3) (`v2.5.6` Thin-Provisioned & Shared Account Quotas), [`podmesh-pve-plugin`](https://github.com/xavdp-pro/podmesh-pve-plugin) (Proxmox VE 8/9), [`podmesh-csi`](https://github.com/xavdp-pro/podmesh-csi) (Kubernetes/Nomad CSI v1.9), [`podmesh-iscsi`](https://github.com/xavdp-pro/podmesh-iscsi) (VMware ESXi / Hyper-V iSCSI target), [`podmesh-windows-mount`](https://github.com/xavdp-pro/podmesh-windows-mount), [`podmesh-macos-mount`](https://github.com/xavdp-pro/podmesh-macos-mount), and [`podmesh-pmbs`](https://github.com/xavdp-pro/podmesh-pmbs).
 
 ---
 
@@ -177,3 +177,15 @@ The MeshFS daemon exposes a JSON REST API consumed by `podmesh`, [`podmesh-pve-p
 ## License
 
 Licensed under the GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for details.
+
+## Work with Xavier de Poorter
+
+I design and build infrastructure, custom applications and SaaS products. If you’re starting a project or need help with an existing system, email me directly at [xavier@xavdp.pro](mailto:xavier@xavdp.pro). A few lines about what you want to build or improve are enough. [Explore my work](https://xavdp.pro/).
+
+---
+
+## Support
+
+If you find this project useful and would like to support its development, you can buy me a coffee:
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/xavdp)
