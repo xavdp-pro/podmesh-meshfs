@@ -283,7 +283,7 @@ pub async fn start_docker_volume_plugin(
                     });
                 }
                 Err(e) => {
-                    warn!(err = %e, "Erreur acceptation socket plugin Podman/Docker");
+                    warn!(err = %e, "Podman/Docker volume plugin socket accept error");
                 }
             }
         }

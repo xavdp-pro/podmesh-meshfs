@@ -1052,14 +1052,14 @@ impl MeshFSEngine {
         let vol = state.volumes.get(volume_name).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Volume '{}' introuvable", volume_name),
+                format!("Volume '{}' not found", volume_name),
             )
         })?;
 
         let inode = vol.get_file(file_path).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Fichier '{}:{}' introuvable", volume_name, file_path),
+                format!("File '{}:{}' not found", volume_name, file_path),
             )
         })?;
 
@@ -1161,7 +1161,7 @@ impl MeshFSEngine {
             let vol = state.volumes.get_mut(volume_name).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("Volume '{}' introuvable", volume_name),
+                    format!("Volume '{}' not found", volume_name),
                 )
             })?;
 

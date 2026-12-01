@@ -88,7 +88,7 @@ impl MeshFSEngine {
                     volume = %vol_name,
                     expected = %vol.merkle_root,
                     actual = %recalculated,
-                    "Incohérence Merkle DAG détectée sur le volume"
+                    "Merkle DAG inconsistency detected on volume"
                 );
                 merkle_valid = false;
             }
@@ -102,7 +102,7 @@ impl MeshFSEngine {
                     let chunk_path = self.chunk_store.chunk_path(&chunk_ref.id);
 
                     if !chunk_path.exists() {
-                        error!(path = %path, chunk = %chunk_ref.id, "Chunk manquant sur le disque");
+                        error!(path = %path, chunk = %chunk_ref.id, "Missing chunk on disk");
                         chunks_missing.push(chunk_ref.id.clone());
                         continue;
                     }
@@ -118,13 +118,13 @@ impl MeshFSEngine {
                                         chunk = %chunk_ref.id,
                                         expected = %clean_id,
                                         actual = %calculated,
-                                        "Bit-rot détecté sur le chunk"
+                                        "Bit-rot detected on chunk"
                                     );
                                     chunks_corrupted.push(chunk_ref.id.clone());
                                 }
                             }
                             Err(e) => {
-                                error!(path = %path, chunk = %chunk_ref.id, err = %e, "Erreur lecture chunk");
+                                error!(path = %path, chunk = %chunk_ref.id, err = %e, "Chunk read error");
                                 chunks_corrupted.push(chunk_ref.id.clone());
                             }
                         }
@@ -136,12 +136,12 @@ impl MeshFSEngine {
         let is_ok = merkle_valid && chunks_missing.is_empty() && chunks_corrupted.is_empty();
         let message = if is_ok {
             format!(
-                "Intégrité vérifiée à 100%: {} volumes, {} fichiers, {} chunks CAS conformes.",
+                "100% integrity verified: {} volumes, {} files, {} compliant CAS chunks.",
                 volumes_checked, files_checked, chunks_checked
             )
         } else {
             format!(
-                "Anomalies détectées: {} chunks manquants, {} chunks corrompus, Merkle valide: {}",
+                "Anomalies detected: {} missing chunks, {} corrupted chunks, Merkle valid: {}",
                 chunks_missing.len(),
                 chunks_corrupted.len(),
                 merkle_valid
@@ -176,7 +176,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
     }
 
     let listener = UnixListener::bind(&socket_path)?;
-    info!(path = %socket_path.display(), "MeshFS Control Unix Socket actif");
+    info!(path = %socket_path.display(), "MeshFS Control Unix Socket active");
 
     let engine = Arc::new(engine);
 
@@ -195,7 +195,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
                                 break;
                             }
                             if line.len() > MAX_CONTROL_LINE {
-                                let err_reply = "{\"ok\":false,\"error\":\"Requête trop volumineuse (dépasse 64KB)\"}\n";
+                                let err_reply = "{\"ok\":false,\"error\":\"Request too large (exceeds 64KB)\"}\n";
                                 let _ = writer.write_all(err_reply.as_bytes()).await;
                                 let _ = writer.flush().await;
                                 break;
@@ -206,7 +206,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
                                 continue;
                             }
 
-                            debug!(raw = %trimmed, "Commande reçue sur le socket de contrôle");
+                            debug!(raw = %trimmed, "Command received on control socket");
 
                             let response = match serde_json::from_str::<ControlRequest>(trimmed) {
                                 Ok(ControlRequest::Ping) => serde_json::json!({
@@ -259,7 +259,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
                                         } else {
                                             serde_json::json!({
                                                 "status": "error",
-                                                "message": format!("Volume '{}' introuvable", volume),
+                                                "message": format!("Volume '{}' not found", volume),
                                             })
                                         }
                                     }
@@ -278,7 +278,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
                                         }
                                         _ => serde_json::json!({
                                             "ok": false,
-                                            "error": format!("Commande inconnue: '{}'. Actions: ping, status, inspect", trimmed)
+                                            "error": format!("Unknown command: '{}'. Actions: ping, status, inspect", trimmed)
                                         }),
                                     }
                                 }
@@ -287,7 +287,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
                             let mut reply = serde_json::to_string(&response).unwrap_or_default();
                             reply.push('\n');
                             if let Err(e) = writer.write_all(reply.as_bytes()).await {
-                                error!(err = %e, "Erreur écriture socket de contrôle");
+                                error!(err = %e, "Control socket write error");
                                 break;
                             }
                             let _ = writer.flush().await;
@@ -296,7 +296,7 @@ pub async fn start_control_socket(engine: MeshFSEngine, socket_path: PathBuf) ->
                     });
                 }
                 Err(e) => {
-                    warn!(err = %e, "Erreur acceptation socket de contrôle Unix");
+                    warn!(err = %e, "Unix control socket accept error");
                 }
             }
         }
@@ -311,7 +311,7 @@ pub async fn query_control_socket(socket_path: &Path, req: &ControlRequest) -> R
     use tokio::net::UnixStream;
     let mut stream = UnixStream::connect(socket_path)
         .await
-        .map_err(|e| format!("Impossible de se connecter au socket '{}': {}", socket_path.display(), e))?;
+        .map_err(|e| format!("Failed to connect to socket '{}': {}", socket_path.display(), e))?;
 
     let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
     payload.push('\n');
@@ -376,7 +376,7 @@ mod tests {
         .unwrap();
 
         assert!(inspect_resp.contains("\"ok\":true"));
-        assert!(inspect_resp.contains("Intégrité vérifiée à 100%"));
+        assert!(inspect_resp.contains("100% integrity verified"));
 
         // Cleanup
         let _ = fs::remove_dir_all(&tmp_dir);

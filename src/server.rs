@@ -722,7 +722,7 @@ async fn delete_snapshot_handler(
             .into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "ok": false, "error": "Snapshot introuvable" })),
+            Json(serde_json::json!({ "ok": false, "error": "Snapshot not found" })),
         )
             .into_response(),
         Err(e) => (
