@@ -1727,6 +1727,10 @@ impl Cluster {
         }
         Ok(out)
     }
+    pub async fn has_blob(&self, clean_hex: &str) -> bool {
+        let key = format!("blake3:{}", crate::chunk::ChunkStore::normalize_id(clean_hex));
+        self.machine.data.lock().await.blobs.contains_key(&key)
+    }
     pub fn authorized_bearer(&self, headers: &axum::http::HeaderMap) -> bool {
         let provided = headers
             .get("authorization")

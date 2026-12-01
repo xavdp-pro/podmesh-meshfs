@@ -1601,6 +1601,14 @@ impl MeshFSEngine {
                 format!("chunk sizes sum to {}, expected {}", total, size),
             ));
         }
+        let chunks: Vec<ChunkRef> = chunks
+            .into_iter()
+            .map(|mut c| {
+                let clean = crate::chunk::ChunkStore::normalize_id(&c.id).to_string();
+                c.id = format!("blake3:{}", clean);
+                c
+            })
+            .collect();
         let clean_path = path.trim_start_matches('/').to_string();
         let inode = Inode {
             revision: 0,

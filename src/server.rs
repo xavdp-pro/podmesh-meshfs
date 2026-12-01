@@ -1971,7 +1971,12 @@ async fn cas_exists_handler(
     axum::extract::Path(hash): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     let clean = crate::chunk::ChunkStore::normalize_id(&hash);
-    let exists = engine.chunk_store.chunk_path(clean).exists();
+    let on_disk = engine.chunk_store.chunk_path(clean).exists();
+    let exists = if let Some(c) = engine.cluster.get() {
+        on_disk && c.has_blob(clean).await
+    } else {
+        on_disk
+    };
     Json(serde_json::json!({"ok": true, "hash": clean, "exists": exists}))
 }
 

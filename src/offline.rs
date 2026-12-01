@@ -20,6 +20,17 @@ use std::io::{self, Read};
 use std::path::Path;
 
 pub const PIN_MANIFEST_FILENAME: &str = ".meshfs-offline-pin.json";
+pub const DIR_MARKER_FILENAME: &str = ".meshfs-dir";
+
+pub fn empty_blake3_digest() -> String {
+    format!("blake3:{}", blake3_digest(b""))
+}
+
+pub fn dir_marker_parent(rel_path: &str) -> Option<&str> {
+    rel_path
+        .strip_suffix(&format!("/{}", DIR_MARKER_FILENAME))
+        .filter(|p| !p.is_empty())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseFileEntry {
@@ -246,7 +257,7 @@ fn scan_file_chunks(full_path: &Path, rel_path: &str) -> io::Result<LocalFileSca
         }
         let slice = buf[..filled].to_vec();
         whole_hasher.update(&slice);
-        let cdigest = blake3_digest(&slice);
+        let cdigest = format!("blake3:{}", blake3_digest(&slice));
         chunks.push((
             ChunkRef {
                 id: cdigest,
@@ -268,6 +279,7 @@ fn scan_file_chunks(full_path: &Path, rel_path: &str) -> io::Result<LocalFileSca
 
 fn scan_workspace_tree(workspace: &Path, prefix: &str) -> io::Result<BTreeMap<String, LocalFileScan>> {
     let mut out = BTreeMap::new();
+    let mut all_dirs = BTreeSet::new();
     if !workspace.exists() {
         return Ok(out);
     }
@@ -276,7 +288,10 @@ fn scan_workspace_tree(workspace: &Path, prefix: &str) -> io::Result<BTreeMap<St
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let fname = entry.file_name().to_string_lossy().into_owned();
-            if fname == PIN_MANIFEST_FILENAME || fname.ends_with(".meshfs.tmp") {
+            if fname == PIN_MANIFEST_FILENAME
+                || fname == DIR_MARKER_FILENAME
+                || fname.ends_with(".meshfs.tmp")
+            {
                 continue;
             }
             let ft = entry.file_type()?;
@@ -285,6 +300,15 @@ fn scan_workspace_tree(workspace: &Path, prefix: &str) -> io::Result<BTreeMap<St
             }
             let p = entry.path();
             if ft.is_dir() {
+                let rel_dir = p
+                    .strip_prefix(workspace)
+                    .map_err(io::Error::other)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let norm_dir = normalize_rel_path(&rel_dir);
+                if !norm_dir.is_empty() {
+                    all_dirs.insert(norm_dir);
+                }
                 stack.push(p);
             } else if ft.is_file() {
                 let rel = p
@@ -299,6 +323,38 @@ fn scan_workspace_tree(workspace: &Path, prefix: &str) -> io::Result<BTreeMap<St
             }
         }
     }
+
+    // Track leaf empty directories via virtual `<dir>/.meshfs-dir` entries (0 bytes on wire,
+    // zero clutter files created inside the user's local directory!).
+    for dir in &all_dirs {
+        if !matches_pin_prefix(dir, prefix) {
+            continue;
+        }
+        let dir_slash = format!("{}/", dir);
+        let has_child_file = out
+            .range(dir_slash.clone()..)
+            .next()
+            .map(|(k, _)| k.starts_with(&dir_slash))
+            .unwrap_or(false);
+        let has_child_dir = all_dirs
+            .range(dir_slash.clone()..)
+            .next()
+            .map(|d| d.starts_with(&dir_slash))
+            .unwrap_or(false);
+        if !has_child_file && !has_child_dir {
+            let marker = format!("{}/{}", dir, DIR_MARKER_FILENAME);
+            out.insert(
+                marker.clone(),
+                LocalFileScan {
+                    path: marker,
+                    size: 0,
+                    digest: empty_blake3_digest(),
+                    chunks: Vec::new(),
+                },
+            );
+        }
+    }
+
     Ok(out)
 }
 
@@ -384,7 +440,7 @@ fn base_entry_from_bytes(rel_path: &str, bytes: &[u8]) -> BaseFileEntry {
     for slice in bytes.chunks(CHUNK_SIZE) {
         whole_hasher.update(slice);
         chunks.push(ChunkRef {
-            id: blake3_digest(slice),
+            id: format!("blake3:{}", blake3_digest(slice)),
             size: slice.len(),
             offset,
         });
@@ -406,6 +462,16 @@ async fn download_remote_file_to_workspace(
     workspace: &Path,
     auth_token: Option<&str>,
 ) -> Result<BaseFileEntry, String> {
+    if let Some(dir_rel) = dir_marker_parent(rel_path) {
+        let dst_dir = workspace.join(dir_rel);
+        fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+        return Ok(BaseFileEntry {
+            path: rel_path.to_string(),
+            size: 0,
+            digest: empty_blake3_digest(),
+            chunks: Vec::new(),
+        });
+    }
     let url = format!("{}/api/v1/meshfs/files/download", remote_url.trim_end_matches('/'));
     // Try both normalized key and leading-slash key for compatibility
     let mut req1 = client.get(&url).query(&[("volume", volume), ("path", rel_path)]);
@@ -580,6 +646,7 @@ pub async fn sync_offline_workspace(
     };
 
     let mut committed_base: BTreeMap<String, BaseFileEntry> = BTreeMap::new();
+    let mut candidate_prune_dirs: BTreeSet<String> = BTreeSet::new();
 
     for rel_path in all_paths {
         let b_dig = manifest.base_files.get(&rel_path).map(|e| e.digest.as_str());
@@ -627,7 +694,10 @@ pub async fn sync_offline_workspace(
                         &mut rep,
                     )
                     .await?;
-                    if committed {
+                    if committed || dir_marker_parent(&rel_path).is_some() {
+                        if let Some(dir_rel) = dir_marker_parent(&rel_path) {
+                            let _ = fs::create_dir_all(workspace.join(dir_rel));
+                        }
                         committed_base.insert(
                             rel_path.clone(),
                             BaseFileEntry {
@@ -707,8 +777,18 @@ pub async fn sync_offline_workspace(
                 )
                 .await?
                 {
-                    let p = workspace.join(&rel_path);
-                    let _ = fs::remove_file(p);
+                    if let Some(dir_rel) = dir_marker_parent(&rel_path) {
+                        candidate_prune_dirs.insert(dir_rel.to_string());
+                    } else {
+                        let p = workspace.join(&rel_path);
+                        let _ = fs::remove_file(&p);
+                        if let Some(parent) = Path::new(&rel_path).parent() {
+                            let parent_norm = normalize_rel_path(&parent.to_string_lossy());
+                            if !parent_norm.is_empty() {
+                                candidate_prune_dirs.insert(parent_norm);
+                            }
+                        }
+                    }
                 } else if let Some(b_entry) = manifest.base_files.get(&rel_path) {
                     committed_base.insert(rel_path, b_entry.clone());
                 }
@@ -789,6 +869,10 @@ pub async fn sync_offline_workspace(
         }
     }
 
+    // Prune local directories emptied by remote file/folder deletions (deepest children first),
+    // while strictly preserving any directory still backed by an entry in `committed_base`.
+    prune_deleted_empty_dirs(workspace, &candidate_prune_dirs, &committed_base);
+
     // Update base_files strictly from the exact snapshots reconciled above (never rescanning
     // concurrently modified local files into base_files prematurely!).
     manifest.base_files = committed_base;
@@ -797,6 +881,50 @@ pub async fn sync_offline_workspace(
     save_pin_manifest(workspace, &manifest)?;
 
     Ok(rep)
+}
+
+fn prune_deleted_empty_dirs<V>(
+    workspace: &Path,
+    seed_dirs: &BTreeSet<String>,
+    committed_base: &BTreeMap<String, V>,
+) {
+    let mut all_ancestors: Vec<String> = BTreeSet::from_iter(seed_dirs.iter().flat_map(|d| {
+        let mut chain = Vec::new();
+        let mut cur = Path::new(d.as_str());
+        loop {
+            let s = normalize_rel_path(&cur.to_string_lossy());
+            if s.is_empty() {
+                break;
+            }
+            chain.push(s);
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => cur = p,
+                _ => break,
+            }
+        }
+        chain
+    }))
+    .into_iter()
+    .collect();
+
+    // Sort deepest paths first so `A/B/C` is removed before `A/B` and `A`
+    all_ancestors.sort_by(|a, b| {
+        let depth_a = a.matches('/').count();
+        let depth_b = b.matches('/').count();
+        depth_b.cmp(&depth_a).then_with(|| b.cmp(a))
+    });
+
+    for dir_rel in all_ancestors {
+        let dir_slash = format!("{}/", dir_rel);
+        let has_committed_descendant = committed_base
+            .range(dir_slash.clone()..)
+            .next()
+            .map(|(k, _)| k.starts_with(&dir_slash))
+            .unwrap_or(false);
+        if !has_committed_descendant {
+            let _ = fs::remove_dir(workspace.join(&dir_rel));
+        }
+    }
 }
 
 async fn push_conflict_copy_guaranteed(
@@ -871,11 +999,11 @@ async fn push_delta_file(
         if exists {
             rep.unchanged_chunks_reused += 1;
         } else {
-            let put_chunk_url = format!(
-                "{}/api/v1/meshfs/cas/chunk/{}?volume={}&path={}",
-                remote_url, clean_hash, volume, target_rel_path
-            );
-            let mut req = client.post(&put_chunk_url).body(bytes.clone());
+            let put_chunk_url = format!("{}/api/v1/meshfs/cas/chunk/{}", remote_url, clean_hash);
+            let mut req = client
+                .post(&put_chunk_url)
+                .query(&[("volume", volume), ("path", target_rel_path)])
+                .body(bytes.clone());
             if let Some(tok) = principal_id {
                 req = req.bearer_auth(tok);
             }
@@ -969,5 +1097,44 @@ mod tests {
                 conflict_copy_path: "Clients/devis (offline-macbook-xav-2026-11-28-bbb).pdf".into()
             }
         );
+    }
+
+    #[test]
+    fn test_empty_directory_scan_and_pruning_lifecycle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "meshfs-empty-dir-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(tmp.join("README-MESHFS/POUETE POUETE")).unwrap();
+        fs::write(tmp.join("README-MESHFS/BIENVENUE.md"), b"hello").unwrap();
+        fs::create_dir_all(tmp.join("Clients/2026/Devis Vides")).unwrap();
+
+        let scanned = scan_workspace_tree(&tmp, "").unwrap();
+        assert!(scanned.contains_key("README-MESHFS/BIENVENUE.md"));
+        // Leaf empty folders get virtual `.meshfs-dir` markers; non-empty parent `README-MESHFS` does not!
+        assert!(scanned.contains_key("README-MESHFS/POUETE POUETE/.meshfs-dir"));
+        assert!(!scanned.contains_key("README-MESHFS/.meshfs-dir"));
+        assert!(scanned.contains_key("Clients/2026/Devis Vides/.meshfs-dir"));
+        assert!(!scanned.contains_key("Clients/2026/.meshfs-dir"));
+        assert!(!scanned.contains_key("Clients/.meshfs-dir"));
+        // And zero physical `.meshfs-dir` file was created on disk!
+        assert!(!tmp.join("README-MESHFS/POUETE POUETE/.meshfs-dir").exists());
+
+        // Pruning `Clients/2026/Devis Vides` when no committed_base entry remains removes the whole empty chain
+        let mut seeds = BTreeSet::new();
+        seeds.insert("Clients/2026/Devis Vides".to_string());
+        seeds.insert("README-MESHFS/POUETE POUETE".to_string());
+        let mut committed = BTreeMap::new();
+        committed.insert("README-MESHFS/BIENVENUE.md".to_string(), ());
+        prune_deleted_empty_dirs(&tmp, &seeds, &committed);
+
+        assert!(!tmp.join("Clients").exists());
+        assert!(!tmp.join("README-MESHFS/POUETE POUETE").exists());
+        assert!(tmp.join("README-MESHFS/BIENVENUE.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
