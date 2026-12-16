@@ -409,6 +409,14 @@ impl ClusterConfig {
 
 const DEFAULT_DELTA_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_DELTA_CHECKPOINT_BATCHES: u64 = 256;
+const COMPACTION_FAILURE_BACKOFF_SECS: u64 = 60;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 fn delta_checkpoint_thresholds() -> (u64, u64) {
     let bytes = std::env::var("MESHFS_DELTA_CHECKPOINT_BYTES")
@@ -434,6 +442,7 @@ pub struct Db {
     log_io: Arc<Semaphore>,
     delta_bytes: Arc<std::sync::atomic::AtomicU64>,
     delta_batches: Arc<std::sync::atomic::AtomicU64>,
+    compact_backoff_until: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Db {
     fn open(path: &Path) -> io::Result<Self> {
@@ -453,13 +462,26 @@ impl Db {
             log_io: Arc::new(Semaphore::new(1)),
             delta_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
             delta_batches: Arc::new(std::sync::atomic::AtomicU64::new(batches)),
+            compact_backoff_until: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
     fn should_checkpoint_deltas(&self) -> bool {
+        let backoff_until = self
+            .compact_backoff_until
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if backoff_until > 0 && now_unix_secs() < backoff_until {
+            return false;
+        }
         let (max_bytes, max_batches) = delta_checkpoint_thresholds();
         let bytes = self.delta_bytes.load(std::sync::atomic::Ordering::Relaxed);
         let batches = self.delta_batches.load(std::sync::atomic::Ordering::Relaxed);
         (max_bytes > 0 && bytes >= max_bytes) || (max_batches > 0 && batches >= max_batches)
+    }
+    fn record_compaction_failure(&self) {
+        self.compact_backoff_until.store(
+            now_unix_secs().saturating_add(COMPACTION_FAILURE_BACKOFF_SECS),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     // One shared admission lane across storage/read clones. The permit lives
     // inside the blocking task, so caller cancellation cannot release the lane
@@ -613,6 +635,10 @@ impl Db {
             .store(rem_batches, std::sync::atomic::Ordering::Relaxed);
         self.delta_bytes
             .store(rem_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.compact_backoff_until
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // Best-effort WAL truncation after pruning machine_deltas; never fail checkpoint on busy WAL.
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 }
@@ -876,7 +902,8 @@ impl Machine {
                 return Err(se("durable apply marker differs from reconstructed state"));
             }
         }
-        tx.commit().map_err(se)?;
+        // Pure read-only snapshot: drop/rollback transaction without committing writes.
+        drop(tx);
         Ok((state, stats))
     }
     async fn mirror(&self, data: &MachineData) {
@@ -1443,7 +1470,14 @@ impl RaftStateMachine<Types> for Arc<Machine> {
             if machine.db.should_checkpoint_deltas() {
                 let _compact = SlowPhase::new("apply", "delta_checkpoint_compact")
                     .with_correlation(correlation);
-                machine.db.checkpoint(&s, false)?;
+                // Optional local compaction must NEVER fail a durably persisted Raft apply.
+                if let Err(e) = machine.db.checkpoint(&s, false) {
+                    machine.db.record_compaction_failure();
+                    eprintln!(
+                        "[MeshFS] Warning: optional local machine_deltas compaction failed (apply succeeded; backing off {}s): {}",
+                        COMPACTION_FAILURE_BACKOFF_SECS, e
+                    );
+                }
             }
             Ok::<_, StorageError<u64>>(out)
         })
@@ -1759,11 +1793,18 @@ impl Cluster {
             let mut s = machine.data.lock().await;
             *s = recovered;
             if db.should_checkpoint_deltas() {
-                db.checkpoint(&s, false).map_err(err)?;
-                eprintln!(
-                    "[MeshFS] Startup local state checkpoint compacted machine_deltas up to {:?} (Raft logs preserved).",
-                    s.applied
-                );
+                if let Err(e) = db.checkpoint(&s, false) {
+                    db.record_compaction_failure();
+                    eprintln!(
+                        "[MeshFS] Warning: startup local checkpoint skipped due to storage error (replayed state intact): {}",
+                        e
+                    );
+                } else {
+                    eprintln!(
+                        "[MeshFS] Startup local state checkpoint compacted machine_deltas up to {:?} (Raft logs preserved).",
+                        s.applied
+                    );
+                }
             }
             machine.mirror(&s).await;
         }
@@ -1820,6 +1861,24 @@ impl Cluster {
     pub async fn has_blob(&self, clean_hex: &str) -> bool {
         let key = format!("blake3:{}", crate::chunk::ChunkStore::normalize_id(clean_hex));
         self.machine.data.lock().await.blobs.contains_key(&key)
+    }
+    pub async fn staged_chunk_ids(&self) -> Vec<String> {
+        let data = self.machine.data.lock().await;
+        let mut out = Vec::with_capacity(data.blobs.len() + data.recent_staging.len());
+        for id in data.blobs.keys().chain(data.recent_staging.iter()) {
+            out.push(crate::chunk::ChunkStore::normalize_id(id).to_string());
+        }
+        out
+    }
+    pub async fn is_staged_chunk(&self, clean_hex: &str) -> bool {
+        let norm = crate::chunk::ChunkStore::normalize_id(clean_hex);
+        let key = format!("blake3:{norm}");
+        let data = self.machine.data.lock().await;
+        data.blobs.contains_key(&key)
+            || data
+                .recent_staging
+                .iter()
+                .any(|id| crate::chunk::ChunkStore::normalize_id(id) == norm)
     }
     pub fn authorized_bearer(&self, headers: &axum::http::HeaderMap) -> bool {
         let provided = headers
@@ -3242,6 +3301,148 @@ mod tests {
         let (recovered, stats) = machine.restored_state_with_stats().unwrap();
         assert_eq!(recovered.applied.unwrap().index, 260);
         assert_eq!(stats.batches as i64, delta_rows);
+    }
+
+    #[tokio::test]
+    async fn byte_threshold_compaction_and_gc_staged_chunk_protection() {
+        let (_guard, db, mut machine) = Builder.build().await.unwrap();
+        // Pre-seed Raft logs to confirm local byte-triggered compaction never purges Raft logs.
+        {
+            let c = db.conn.lock().unwrap();
+            let e: Entry<Types> = Entry {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+                payload: EntryPayload::Blank,
+            };
+            c.execute(
+                "INSERT INTO logs(idx,entry) VALUES(1,?)",
+                [serde_json::to_string(&e).unwrap()],
+            )
+            .unwrap();
+        }
+        // Stage a chunk, then simulate crossing DEFAULT_DELTA_CHECKPOINT_BYTES without mutating global env.
+        let chunk_bytes = vec![0x5Au8; 64 * 1024];
+        let expected_digest = blake3_digest(&chunk_bytes);
+        db.delta_bytes.store(
+            DEFAULT_DELTA_CHECKPOINT_BYTES,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let stage_entry = Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+            payload: EntryPayload::Normal(Command {
+                id: "stage-gc-protect".into(),
+                epoch: 0,
+                action: Action::StageChunk {
+                    hex: hex::encode(&chunk_bytes),
+                },
+            }),
+        };
+        machine.apply([stage_entry]).await.unwrap();
+
+        // Compaction must have cleared machine_deltas, reset delta_bytes to 0, and preserved Raft logs.
+        let (delta_rows, log_rows): (i64, i64) = {
+            let c = db.conn.lock().unwrap();
+            (
+                c.query_row("SELECT COUNT(*) FROM machine_deltas", [], |r| r.get(0))
+                    .unwrap(),
+                c.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(delta_rows, 0);
+        assert_eq!(log_rows, 1);
+        assert_eq!(
+            db.delta_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        // Verify staged chunk remains tracked in MachineData.blobs + recent_staging after compaction.
+        let state = machine.data.lock().await;
+        let full_key = format!("blake3:{expected_digest}");
+        assert!(state.blobs.contains_key(&full_key));
+        assert!(state.recent_staging.contains(&full_key));
+    }
+
+    #[tokio::test]
+    async fn full_cluster_start_cold_restart_replays_and_serves_raft() {
+        let dir = std::env::temp_dir().join(format!(
+            "meshfs-full-cluster-cold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var(
+            "MESHFS_CLUSTER_TOKEN",
+            "0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let mut peers = BTreeMap::new();
+        peers.insert(1u64, "http://127.0.0.1:17999".to_string());
+        let cfg = ClusterConfig {
+            cluster: "cold-restart-test".into(),
+            node_id: 1,
+            peers,
+        };
+
+        // First boot + bootstrap + write a volume & staged chunk.
+        {
+            let engine = MeshFSEngine::new(&dir, "cold-restart-test", 17999)
+                .await
+                .unwrap();
+            let cluster = Cluster::start(engine.clone(), cfg.clone(), true)
+                .await
+                .unwrap();
+            let _ = engine.cluster.set(cluster.clone());
+            // Wait briefly for single-node leader election.
+            for _ in 0..40 {
+                if cluster.raft.metrics().borrow().current_leader == Some(1) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(cluster.raft.metrics().borrow().current_leader, Some(1));
+            cluster
+                .write(Action::CreateVolume {
+                    name: "v-cold".into(),
+                    at: "2026-12-16T00:00:00Z".into(),
+                })
+                .await
+                .unwrap();
+            let staged_payload = vec![0xA5u8; 32 * 1024];
+            let expected_hash = blake3_digest(&staged_payload);
+            cluster
+                .write(Action::StageChunk {
+                    hex: hex::encode(&staged_payload),
+                })
+                .await
+                .unwrap();
+            assert!(cluster.is_staged_chunk(&expected_hash).await);
+            let _ = cluster.raft.shutdown().await;
+        }
+
+        // Second boot: full cold Cluster::start() (including Raft::new() + get_current_snapshot()).
+        {
+            let engine2 = MeshFSEngine::new(&dir, "cold-restart-test", 17999)
+                .await
+                .unwrap();
+            let cluster2 = Cluster::start(engine2.clone(), cfg.clone(), false)
+                .await
+                .unwrap();
+            let _ = engine2.cluster.set(cluster2.clone());
+            for _ in 0..40 {
+                if cluster2.raft.metrics().borrow().current_leader == Some(1) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(cluster2.raft.metrics().borrow().current_leader, Some(1));
+            assert!(engine2.state.read().await.volumes.contains_key("v-cold"));
+            let staged_ids = cluster2.staged_chunk_ids().await;
+            assert!(!staged_ids.is_empty());
+            let _ = cluster2.raft.shutdown().await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-# podmesh-meshfs (v2.5.8)
+# podmesh-meshfs (v2.5.9)
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
 > **Universal Multi-Platform (Linux + Windows + macOS + Proxmox VE + Kubernetes CSI + iSCSI + TrueNAS + Synology + Podman) 4 MiB Content-Addressable & Distributed Storage Engine.**  
@@ -52,7 +52,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ```text
 +-----------------------------------------------------------------------+
-|                       podmesh-meshfs (v2.5.8)                         |
+|                       podmesh-meshfs (v2.5.9)                         |
 +-----------------------------------+-----------------------------------+
 |     Pure Rust Daemon (meshfs)     |    Standalone P2P (meshfs-p2p)    |
 |                                   |                                   |
@@ -74,7 +74,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 | Path | Description |
 | :--- | :--- |
-| `Cargo.toml` | Rust package manifest (`meshfs` v2.5.8) |
+| `Cargo.toml` | Rust package manifest (`meshfs` v2.5.9) |
 | `src/main.rs` | Binary entrypoint and runtime dispatcher |
 | `src/cli.rs` | Command-line interface parser (`clap`) |
 | `src/engine.rs` | Core storage engine, atomic writes, and `FICLONE` reflink execution |
@@ -88,7 +88,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/storage.rs` | Local disk layout and SQLite metadata persistence |
 | `src/volume.rs` | Logical volume lifecycle and quota management |
 | `bin/meshfs-p2p` | Standalone Peer-to-Peer CAS replication engine for LAN clusters & Podman |
-| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.5.8_amd64.deb`) |
+| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.5.9_amd64.deb`) |
 
 ---
 
@@ -106,7 +106,7 @@ The compiled binary is generated at `target/release/meshfs`.
 
 ```bash
 ./packaging/build-deb-meshfs.sh
-sudo dpkg -i dist/podmesh-meshfs_2.5.8_amd64.deb
+sudo dpkg -i dist/podmesh-meshfs_2.5.9_amd64.deb
 ```
 
 This installs `/usr/bin/meshfs`, `/etc/meshfs/config.json`, the default `meshfs.service` unit (port `7443`), and the multi-instance systemd template `meshfs@.service`.

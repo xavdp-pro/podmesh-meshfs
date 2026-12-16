@@ -441,6 +441,13 @@ impl MeshFSEngine {
                 }
             }
         }
+        // Protect Raft-staged chunks (`MachineData.blobs` and `recent_staging`) so local
+        // delta compaction + GC can never unlink an unpublished staged chunk before CommitFile.
+        if let Some(cluster) = self.cluster.get() {
+            for id in cluster.staged_chunk_ids().await {
+                referenced.insert(id);
+            }
+        }
         collect_cas_hashes_from_dir(&self.meta_dir, &mut referenced);
         collect_cas_hashes_from_dir(&self.data_dir.join("s3").join("buckets"), &mut referenced);
         collect_cas_hashes_from_dir(&self.data_dir.join("s3").join("multipart"), &mut referenced);
@@ -503,7 +510,11 @@ impl MeshFSEngine {
                                             .any(|c| ChunkStore::normalize_id(&c.id) == fname)
                                     })
                                 });
-                                if newly_referenced {
+                                let staged_in_raft = match self.cluster.get() {
+                                    Some(cluster) => cluster.is_staged_chunk(&fname).await,
+                                    None => false,
+                                };
+                                if newly_referenced || staged_in_raft {
                                     retained_physical_bytes =
                                         retained_physical_bytes.saturating_add(file_len);
                                 } else if fs::remove_file(&p).is_ok() {

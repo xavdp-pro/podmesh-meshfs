@@ -101,8 +101,13 @@ async fn main() -> ExitCode {
             }
 
             // Start native Podman/Docker Volume Plugin listener (`/run/docker/plugins/meshfs.sock`)
+            // unless disabled for secondary/multi-instance daemons.
             #[cfg(unix)]
-            if let Err(e) = start_docker_volume_plugin(engine.clone(), d.plugin_socket.clone()).await {
+            if d.disable_docker_plugin {
+                info!("Podman/Docker volume plugin disabled (--disable-docker-plugin / MESHFS_DISABLE_DOCKER_PLUGIN)");
+            } else if let Err(e) =
+                start_docker_volume_plugin(engine.clone(), d.plugin_socket.clone()).await
+            {
                 error!(path = %d.plugin_socket.display(), "Failed to initialize Podman/Docker volume plugin: {}", e);
             } else {
                 info!(socket = %d.plugin_socket.display(), "Podman/Docker volume plugin (`--driver meshfs`) active");

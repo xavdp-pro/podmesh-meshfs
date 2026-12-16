@@ -13,7 +13,7 @@ pub const DEFAULT_SOCKET: &str = "/var/lib/meshfs/meshfs.sock";
 #[command(
     name = "meshfs",
     author = "Xavier DP <xavier@xavdp.pro>",
-    version = "2.5.4",
+    version = env!("CARGO_PKG_VERSION"),
     about = "MeshFS — Ultra-lightweight Sovereign Distributed Filesystem for PodMesh & Proxmox VE",
     long_about = "MeshFS operates autonomously from 1 node to N nodes with zero Ceph dependencies.\nSplits files into immutable 4MB CAS SHA-256 chunks, manages Merkle trees and provides instant CoW snapshots."
 )]
@@ -347,6 +347,11 @@ pub struct DaemonArgs {
     /// Path to Podman/Docker Volume Plugin Unix Domain Socket
     #[arg(long, default_value = "/run/docker/plugins/meshfs.sock")]
     pub plugin_socket: PathBuf,
+
+    /// Disable Podman/Docker Volume Plugin socket & /etc/docker/plugins/meshfs.spec registration
+    /// (mandatory for secondary/multi-instance daemons co-hosted on the same machine)
+    #[arg(long, env = "MESHFS_DISABLE_DOCKER_PLUGIN", default_value_t = false)]
+    pub disable_docker_plugin: bool,
 }
 
 #[derive(Args, Debug)]

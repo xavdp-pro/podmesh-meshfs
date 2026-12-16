@@ -2,6 +2,16 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.5.9] — 2026-12-16
+
+### Fixed (GPT-6.3 Astra & Meta Muse Council Counter-Review Hardening)
+- **CAS GC protection for Raft-staged chunks (`src/engine.rs`, `src/cluster.rs`)**: `run_universal_cas_gc()` now protects all chunk digests referenced in `MachineData.blobs` and `recent_staging` (both during initial scan and final pre-unlink re-verification) so local delta compaction + GC can never delete a staged chunk prior to `CommitFile`.
+- **Non-fatal local compaction with backoff & WAL truncation (`src/cluster.rs`)**: Optional `machine_deltas` compaction inside `Machine::apply()` and `Cluster::start()` never propagates storage errors to OpenRaft after a durable `persist_apply()` commit; failures log a warning and apply a `60 s` retry backoff, while successful checkpoints run best-effort `PRAGMA wal_checkpoint(TRUNCATE)`.
+- **Read-only startup replay transaction (`src/cluster.rs`)**: `Machine::restored_state_with_stats()` drops its `DEFERRED` read snapshot without calling `tx.commit()`.
+- **Multi-instance Docker plugin isolation (`src/cli.rs`, `src/main.rs`, `packaging/build-deb-meshfs.sh`)**: Added `--disable-docker-plugin` / `MESHFS_DISABLE_DOCKER_PLUGIN=1` (enabled by default in `meshfs@.service`) so secondary instances never overwrite `/run/docker/plugins/meshfs.sock` or `/etc/docker/plugins/meshfs.spec`.
+- **Accurate CLI version reporting (`src/cli.rs`)**: Replaced hardcoded `"2.5.4"` with `env!("CARGO_PKG_VERSION")` so `meshfs --version` always matches the package release.
+- **Hardened `DEBIAN/postinst` & `meshfs@.service` (`packaging/build-deb-meshfs.sh`)**: Removed legacy `rm -f /etc/systemd/system/meshfs.service` to preserve administrator-owned units; switched upgrade restarts to validated, deduplicated Bash arrays with `systemctl try-restart` and `ConditionPathExists=/etc/meshfs/instances/%i.env`.
+
 ## [2.5.8] — 2026-12-16
 
 ### Added & Improved (Systemd Multi-Instance & Upgrade Safety)

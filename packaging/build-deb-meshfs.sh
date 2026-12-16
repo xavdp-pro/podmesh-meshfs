@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# PodMesh MeshFS v2.5.8 — Debian 13 (Trixie) Package Builder
+# PodMesh MeshFS v2.5.9 — Debian 13 (Trixie) Package Builder
 # Hardened under Claude Fable 5.1 & GPT-6 Astra Counter-Reviews:
 #  - Enforces 0755 on ./ and OS directories; 0700 on /etc/meshfs & /var/lib/meshfs
 #  - Debian 13 usrmerge compliance (/usr/lib/systemd/system/meshfs.service)
@@ -12,7 +12,7 @@ set -euo pipefail
 umask 0022
 
 PKG_NAME="podmesh-meshfs"
-PKG_VERSION="2.5.8"
+PKG_VERSION="2.5.9"
 PKG_ARCH="amd64"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$(mktemp -d /tmp/build-${PKG_NAME}.XXXXXX)"
@@ -53,7 +53,7 @@ fi
 # 2. Default configuration (/etc/meshfs/config.json)
 cat << 'EOF' > "${BUILD_DIR}/etc/meshfs/config.json"
 {
-  "version": "2.5.8",
+  "version": "2.5.9",
   "clusterName": "meshfs-cluster",
   "port": 7443,
   "dataDir": "/var/lib/meshfs",
@@ -74,7 +74,7 @@ chmod 0644 "${BUILD_DIR}/DEBIAN/conffiles"
 # 4. Debian 13 usrmerge systemd unit (/usr/lib/systemd/system/meshfs.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 [Unit]
-Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Daemon (v2.5.8)
+Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Daemon (v2.5.9)
 After=network-online.target local-fs.target
 Wants=network-online.target
 
@@ -102,21 +102,23 @@ chmod 0644 "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 # 4b. Multi-instance systemd template (/usr/lib/systemd/system/meshfs@.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs@.service"
 [Unit]
-Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Instance (%i, v2.5.8)
+Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Instance (%i, v2.5.9)
 After=network-online.target local-fs.target
 Wants=network-online.target
+ConditionPathExists=/etc/meshfs/instances/%i.env
 
 [Service]
 Type=simple
 User=root
 Group=root
 UMask=0077
-Environment=MESHFS_PORT=7443
+Environment=MESHFS_PORT=7445
 Environment=MESHFS_DATA_DIR=/var/lib/meshfs-%i
 Environment=MESHFS_SOCKET=/var/lib/meshfs-%i/meshfs.sock
+Environment=MESHFS_DISABLE_DOCKER_PLUGIN=1
 Environment=MESHFS_EXTRA_ARGS=
-EnvironmentFile=-/etc/meshfs/instances/%i.env
-ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root ${MESHFS_DATA_DIR}
+EnvironmentFile=/etc/meshfs/instances/%i.env
+ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root -- ${MESHFS_DATA_DIR}
 ExecStart=/usr/bin/meshfs daemon --port ${MESHFS_PORT} --data-dir ${MESHFS_DATA_DIR} --socket ${MESHFS_SOCKET} $MESHFS_EXTRA_ARGS
 Restart=on-failure
 RestartSec=2
@@ -143,7 +145,7 @@ Depends: libc6 (>= 2.36), systemd, fuse3
 Recommends: podmesh-pve-plugin (>= 2.5.3), python3
 Maintainer: Xavier DP <xavier@xavdp.pro>
 Homepage: https://meshfs.xavdp.pro
-Description: PodMesh MeshFS — Pure Rust 4MB CAS Distributed Filesystem (v2.5.8)
+Description: PodMesh MeshFS — Pure Rust 4MB CAS Distributed Filesystem (v2.5.9)
  Ultra-lightweight distributed and peer-to-peer filesystem operating seamlessly
  from 1 standalone node up to N-node clusters. Features 4 MiB SHA-256 Content
  Addressable Storage (CAS), Merkle Copy-on-Write snapshots, Unix Domain Socket
@@ -163,40 +165,47 @@ if [ "${1:-}" = "configure" ]; then
         chmod 0600 /etc/meshfs/config.json
         chown root:root /etc/meshfs/config.json
     fi
-    if [ -f /etc/systemd/system/meshfs.service ] && [ ! -L /etc/systemd/system/meshfs.service ]; then
-        rm -f /etc/systemd/system/meshfs.service
-    fi
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        systemctl daemon-reload || true
+        systemctl daemon-reload
         if [ -z "${OLD_VERSION}" ]; then
             # Fresh install: enable default meshfs.service unless masked or templated instances are already active.
-            ACTIVE_TEMPLATES="$(systemctl list-units --type=service --state=active --no-legend --plain 'meshfs@*.service' 2>/dev/null | awk '{print $1}' || true)"
+            ACTIVE_TEMPLATES="$(systemctl list-units --type=service --state=active,activating --no-legend --plain 'meshfs@*.service' 2>/dev/null | awk '{print $1}' || true)"
             UNIT_STATE="$(systemctl is-enabled meshfs.service 2>/dev/null || true)"
-            if [ "${UNIT_STATE}" != "masked" ] && [ -z "${ACTIVE_TEMPLATES}" ]; then
-                systemctl enable meshfs.service || true
-                systemctl restart meshfs.service || true
-                echo "[MeshFS] Service meshfs.service (v2.5.8) enabled and started on :7443 + /var/lib/meshfs/meshfs.sock."
+            if [ "${UNIT_STATE}" != "masked" ] && [ "${UNIT_STATE}" != "masked-runtime" ] && [ -z "${ACTIVE_TEMPLATES}" ]; then
+                systemctl enable meshfs.service
+                systemctl restart meshfs.service
+                echo "[MeshFS] Service meshfs.service (v2.5.9) enabled and started on :7443 + /var/lib/meshfs/meshfs.sock."
             fi
         else
-            # Upgrade: never start stopped/disabled units; restart only currently active MeshFS units.
-            UNITS_TO_RESTART=""
-            if systemctl is-active --quiet meshfs.service 2>/dev/null; then
-                UNITS_TO_RESTART="${UNITS_TO_RESTART} meshfs.service"
-            fi
-            for u in $(systemctl list-units --type=service --state=active --no-legend --plain 'meshfs@*.service' 2>/dev/null | awk '{print $1}' || true); do
-                UNITS_TO_RESTART="${UNITS_TO_RESTART} ${u}"
-            done
+            # Upgrade: never enable/start stopped or disabled units; try-restart only validated active MeshFS units.
+            declare -A SEEN_UNITS=()
+            declare -a UNITS_TO_RESTART=()
+            add_unit_if_active() {
+                local u="$1"
+                if [[ ! "${u}" =~ ^[A-Za-z0-9_.@-]+\.service$ ]]; then
+                    echo "[MeshFS] Skipping invalid unit entry: ${u}" >&2
+                    return 0
+                fi
+                if [ -z "${SEEN_UNITS[${u}]+x}" ] && systemctl is-active --quiet "${u}" 2>/dev/null; then
+                    SEEN_UNITS["${u}"]=1
+                    UNITS_TO_RESTART+=("${u}")
+                fi
+            }
+            add_unit_if_active "meshfs.service"
+            while IFS= read -r u; do
+                [ -n "${u}" ] && add_unit_if_active "${u}"
+            done < <(systemctl list-units --type=service --state=active,activating --no-legend --plain 'meshfs@*.service' 2>/dev/null | awk '{print $1}' || true)
             if [ -f /etc/meshfs/managed-units.list ]; then
                 while IFS= read -r line; do
                     u="$(printf '%s' "${line}" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-                    if [ -n "${u}" ] && systemctl is-active --quiet "${u}" 2>/dev/null; then
-                        UNITS_TO_RESTART="${UNITS_TO_RESTART} ${u}"
-                    fi
+                    [ -n "${u}" ] && add_unit_if_active "${u}"
                 done < /etc/meshfs/managed-units.list
+            else
+                echo "[MeshFS] Note: /etc/meshfs/managed-units.list not present; any legacy custom units must be restarted manually or listed there."
             fi
-            for u in ${UNITS_TO_RESTART}; do
-                echo "[MeshFS] Upgrade (v2.5.8): restarting active unit ${u}..."
-                systemctl restart "${u}" || true
+            for u in "${UNITS_TO_RESTART[@]}"; do
+                echo "[MeshFS] Upgrade (v2.5.9): restarting active unit ${u}..."
+                systemctl try-restart "${u}"
             done
         fi
     fi
