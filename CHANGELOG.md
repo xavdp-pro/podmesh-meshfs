@@ -2,6 +2,14 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.5.8] — 2026-12-16
+
+### Added & Improved (Systemd Multi-Instance & Upgrade Safety)
+- **Multi-instance systemd template (`meshfs@.service`) & upgrade-safe `DEBIAN/postinst` (`packaging/build-deb-meshfs.sh`)**:
+  - Ships `/usr/lib/systemd/system/meshfs@.service` reading `/etc/meshfs/instances/%i.env` for standardized co-hosting of multiple MeshFS clusters or Raft arbiters on one host without ad-hoc unit names.
+  - Hardens `DEBIAN/postinst` so upgrades (`$2` non-empty) never start or re-enable stopped/disabled/masked `meshfs.service` units, and instead restart only currently active `meshfs.service`, active `meshfs@*.service` instances, and active legacy units registered in `/etc/meshfs/managed-units.list`.
+  - Documented multi-instance template configuration and upgrade behavior in `README.md` and `AI_INSTALL_AND_CONFIG.md`.
+
 ## [2.5.7] — 2026-12-16
 
 ### Fixed (Priority P1 — Critical OOM Prevention on Restart)

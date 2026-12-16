@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# PodMesh MeshFS v2.5.7 — Debian 13 (Trixie) Package Builder
+# PodMesh MeshFS v2.5.8 — Debian 13 (Trixie) Package Builder
 # Hardened under Claude Fable 5.1 & GPT-6 Astra Counter-Reviews:
 #  - Enforces 0755 on ./ and OS directories; 0700 on /etc/meshfs & /var/lib/meshfs
 #  - Debian 13 usrmerge compliance (/usr/lib/systemd/system/meshfs.service)
@@ -12,7 +12,7 @@ set -euo pipefail
 umask 0022
 
 PKG_NAME="podmesh-meshfs"
-PKG_VERSION="2.5.7"
+PKG_VERSION="2.5.8"
 PKG_ARCH="amd64"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$(mktemp -d /tmp/build-${PKG_NAME}.XXXXXX)"
@@ -33,7 +33,7 @@ mkdir -p -m 0755 "${BUILD_DIR}/DEBIAN"
 mkdir -p -m 0755 "${BUILD_DIR}/usr" "${BUILD_DIR}/usr/bin" "${BUILD_DIR}/usr/lib" \
   "${BUILD_DIR}/usr/lib/systemd" "${BUILD_DIR}/usr/lib/systemd/system"
 mkdir -p -m 0755 "${BUILD_DIR}/etc" "${BUILD_DIR}/var" "${BUILD_DIR}/var/lib"
-mkdir -p -m 0700 "${BUILD_DIR}/etc/meshfs"
+mkdir -p -m 0700 "${BUILD_DIR}/etc/meshfs" "${BUILD_DIR}/etc/meshfs/instances"
 mkdir -p -m 0700 "${BUILD_DIR}/var/lib/meshfs"
 mkdir -p -m 0700 "${BUILD_DIR}/var/lib/meshfs/chunks"
 mkdir -p -m 0700 "${BUILD_DIR}/var/lib/meshfs/meta"
@@ -53,7 +53,7 @@ fi
 # 2. Default configuration (/etc/meshfs/config.json)
 cat << 'EOF' > "${BUILD_DIR}/etc/meshfs/config.json"
 {
-  "version": "2.5.7",
+  "version": "2.5.8",
   "clusterName": "meshfs-cluster",
   "port": 7443,
   "dataDir": "/var/lib/meshfs",
@@ -74,7 +74,7 @@ chmod 0644 "${BUILD_DIR}/DEBIAN/conffiles"
 # 4. Debian 13 usrmerge systemd unit (/usr/lib/systemd/system/meshfs.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 [Unit]
-Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Daemon (v2.5.7)
+Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Daemon (v2.5.8)
 After=network-online.target local-fs.target
 Wants=network-online.target
 
@@ -99,6 +99,36 @@ WantedBy=multi-user.target
 EOF
 chmod 0644 "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 
+# 4b. Multi-instance systemd template (/usr/lib/systemd/system/meshfs@.service)
+cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs@.service"
+[Unit]
+Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Instance (%i, v2.5.8)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=MESHFS_PORT=7443
+Environment=MESHFS_DATA_DIR=/var/lib/meshfs-%i
+Environment=MESHFS_SOCKET=/var/lib/meshfs-%i/meshfs.sock
+Environment=MESHFS_EXTRA_ARGS=
+EnvironmentFile=-/etc/meshfs/instances/%i.env
+ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root ${MESHFS_DATA_DIR}
+ExecStart=/usr/bin/meshfs daemon --port ${MESHFS_PORT} --data-dir ${MESHFS_DATA_DIR} --socket ${MESHFS_SOCKET} $MESHFS_EXTRA_ARGS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${BUILD_DIR}/usr/lib/systemd/system/meshfs@.service"
+
 INSTALLED_SIZE="$(du -sk "${BUILD_DIR}" | awk '{print $1}')"
 
 # 5. DEBIAN/control
@@ -113,7 +143,7 @@ Depends: libc6 (>= 2.36), systemd, fuse3
 Recommends: podmesh-pve-plugin (>= 2.5.3), python3
 Maintainer: Xavier DP <xavier@xavdp.pro>
 Homepage: https://meshfs.xavdp.pro
-Description: PodMesh MeshFS — Pure Rust 4MB CAS Distributed Filesystem (v2.5.7)
+Description: PodMesh MeshFS — Pure Rust 4MB CAS Distributed Filesystem (v2.5.8)
  Ultra-lightweight distributed and peer-to-peer filesystem operating seamlessly
  from 1 standalone node up to N-node clusters. Features 4 MiB SHA-256 Content
  Addressable Storage (CAS), Merkle Copy-on-Write snapshots, Unix Domain Socket
@@ -126,7 +156,8 @@ cat << 'EOF' > "${BUILD_DIR}/DEBIAN/postinst"
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "configure" ]; then
-    install -d -m 0700 -o root -g root /etc/meshfs /var/lib/meshfs /var/lib/meshfs/chunks /var/lib/meshfs/meta /var/lib/meshfs/volumes /var/lib/meshfs/mounts
+    OLD_VERSION="${2:-}"
+    install -d -m 0700 -o root -g root /etc/meshfs /etc/meshfs/instances /var/lib/meshfs /var/lib/meshfs/chunks /var/lib/meshfs/meta /var/lib/meshfs/volumes /var/lib/meshfs/mounts
     install -d -m 0755 -o root -g root /run/docker/plugins /etc/docker/plugins
     if [ -f /etc/meshfs/config.json ]; then
         chmod 0600 /etc/meshfs/config.json
@@ -137,9 +168,37 @@ if [ "${1:-}" = "configure" ]; then
     fi
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
-        systemctl enable meshfs.service || true
-        systemctl restart meshfs.service || true
-        echo "[MeshFS] Service meshfs.service (v2.5.7) enabled and started on :7443 + /var/lib/meshfs/meshfs.sock."
+        if [ -z "${OLD_VERSION}" ]; then
+            # Fresh install: enable default meshfs.service unless masked or templated instances are already active.
+            ACTIVE_TEMPLATES="$(systemctl list-units --type=service --state=active --no-legend --plain 'meshfs@*.service' 2>/dev/null | awk '{print $1}' || true)"
+            UNIT_STATE="$(systemctl is-enabled meshfs.service 2>/dev/null || true)"
+            if [ "${UNIT_STATE}" != "masked" ] && [ -z "${ACTIVE_TEMPLATES}" ]; then
+                systemctl enable meshfs.service || true
+                systemctl restart meshfs.service || true
+                echo "[MeshFS] Service meshfs.service (v2.5.8) enabled and started on :7443 + /var/lib/meshfs/meshfs.sock."
+            fi
+        else
+            # Upgrade: never start stopped/disabled units; restart only currently active MeshFS units.
+            UNITS_TO_RESTART=""
+            if systemctl is-active --quiet meshfs.service 2>/dev/null; then
+                UNITS_TO_RESTART="${UNITS_TO_RESTART} meshfs.service"
+            fi
+            for u in $(systemctl list-units --type=service --state=active --no-legend --plain 'meshfs@*.service' 2>/dev/null | awk '{print $1}' || true); do
+                UNITS_TO_RESTART="${UNITS_TO_RESTART} ${u}"
+            done
+            if [ -f /etc/meshfs/managed-units.list ]; then
+                while IFS= read -r line; do
+                    u="$(printf '%s' "${line}" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+                    if [ -n "${u}" ] && systemctl is-active --quiet "${u}" 2>/dev/null; then
+                        UNITS_TO_RESTART="${UNITS_TO_RESTART} ${u}"
+                    fi
+                done < /etc/meshfs/managed-units.list
+            fi
+            for u in ${UNITS_TO_RESTART}; do
+                echo "[MeshFS] Upgrade (v2.5.8): restarting active unit ${u}..."
+                systemctl restart "${u}" || true
+            done
+        fi
     fi
 fi
 exit 0

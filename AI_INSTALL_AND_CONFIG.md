@@ -120,6 +120,25 @@ systemctl daemon-reload
 systemctl enable --now meshfs.service
 ```
 
+### 3.1 Multi-Instance Template (`meshfs@.service`) & Upgrade Interoperability
+
+Never invent ad-hoc custom unit names when co-hosting multiple MeshFS clusters or Raft arbiters on the same machine. Use the packaged `meshfs@.service` template (`/usr/lib/systemd/system/meshfs@.service`) configured via `/etc/meshfs/instances/<instance>.env`:
+
+```bash
+install -d -m 0700 /etc/meshfs/instances
+cat << 'EOF' > /etc/meshfs/instances/arbiter.env
+MESHFS_PORT=7445
+MESHFS_DATA_DIR=/var/lib/meshfs-arbiter
+MESHFS_SOCKET=/var/lib/meshfs-arbiter/meshfs.sock
+MESHFS_CLUSTER_TOKEN=<32+ char cluster token>
+MESHFS_EXTRA_ARGS=--cluster-config /etc/meshfs/instances/arbiter.json
+EOF
+chmod 0600 /etc/meshfs/instances/arbiter.env
+systemctl enable --now meshfs@arbiter.service
+```
+
+During package upgrades (`dpkg -i` / `apt upgrade`), `DEBIAN/postinst` restarts only currently active `meshfs.service`, active `meshfs@*.service` instances, and any active legacy custom units explicitly listed (one unit per line) in `/etc/meshfs/managed-units.list`. Stopped or masked units are never re-enabled on upgrade.
+
 ---
 
 ## 4. AI-Driven CLI & Socket Operations (JSON Output)
