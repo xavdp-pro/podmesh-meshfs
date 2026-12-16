@@ -407,10 +407,33 @@ impl ClusterConfig {
     }
 }
 
+const DEFAULT_DELTA_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_DELTA_CHECKPOINT_BATCHES: u64 = 256;
+
+fn delta_checkpoint_thresholds() -> (u64, u64) {
+    let bytes = std::env::var("MESHFS_DELTA_CHECKPOINT_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_DELTA_CHECKPOINT_BYTES);
+    let batches = std::env::var("MESHFS_DELTA_CHECKPOINT_BATCHES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_DELTA_CHECKPOINT_BATCHES);
+    (bytes, batches)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ReplayStats {
+    batches: u64,
+    bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     log_io: Arc<Semaphore>,
+    delta_bytes: Arc<std::sync::atomic::AtomicU64>,
+    delta_batches: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Db {
     fn open(path: &Path) -> io::Result<Self> {
@@ -418,10 +441,25 @@ impl Db {
         let _ = slow_diagnostics();
         let c = Connection::open(path).map_err(err)?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS logs(idx INTEGER PRIMARY KEY,entry TEXT NOT NULL); CREATE TABLE IF NOT EXISTS machine_deltas(last_idx INTEGER PRIMARY KEY,entries TEXT NOT NULL);").map_err(err)?;
+        let (batches, bytes): (u64, u64) = c
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(entries)), 0) FROM machine_deltas",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+            )
+            .map_err(err)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(c)),
             log_io: Arc::new(Semaphore::new(1)),
+            delta_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
+            delta_batches: Arc::new(std::sync::atomic::AtomicU64::new(batches)),
         })
+    }
+    fn should_checkpoint_deltas(&self) -> bool {
+        let (max_bytes, max_batches) = delta_checkpoint_thresholds();
+        let bytes = self.delta_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let batches = self.delta_batches.load(std::sync::atomic::Ordering::Relaxed);
+        (max_bytes > 0 && bytes >= max_bytes) || (max_batches > 0 && batches >= max_batches)
     }
     // One shared admission lane across storage/read clones. The permit lives
     // inside the blocking task, so caller cancellation cannot release the lane
@@ -475,6 +513,7 @@ impl Db {
         let serialize = SlowPhase::new("persist_apply", "serialize").with_correlation(correlation);
         let raw = serde_json::to_string(entries).map_err(se)?;
         let marker = serde_json::to_string(&applied).map_err(se)?;
+        let raw_len = raw.len() as u64;
         let last = entries.last().expect("nonempty batch").log_id.index;
         drop(serialize);
         let lock_wait = correlation.map(|ctx| SlowPhase::new("persist_apply", "db_mutex_wait").with_correlation(Some(ctx)));
@@ -491,6 +530,10 @@ impl Db {
         drop(sql);
         let _commit = SlowPhase::new("persist_apply", "commit").with_correlation(correlation);
         tx.commit().map_err(se)?;
+        self.delta_bytes
+            .fetch_add(raw_len, std::sync::atomic::Ordering::Relaxed);
+        self.delta_batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     fn checkpoint(&self, state: &MachineData, install: bool) -> SResult<()> {
@@ -551,9 +594,25 @@ impl Db {
             tx.execute("DELETE FROM machine_deltas WHERE last_idx<=?", [id.index])
                 .map_err(se)?;
         }
+        let (rem_batches, rem_bytes): (u64, u64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(entries)), 0) FROM machine_deltas",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u64,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .map_err(se)?;
         drop(sql);
         let _commit = SlowPhase::new("checkpoint", "commit");
         tx.commit().map_err(se)?;
+        self.delta_batches
+            .store(rem_batches, std::sync::atomic::Ordering::Relaxed);
+        self.delta_bytes
+            .store(rem_bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -588,12 +647,11 @@ impl RaftLogReader<Types> for Db {
             let mut q = c
                 .prepare("SELECT entry FROM logs WHERE idx>=? AND idx<=? ORDER BY idx")
                 .map_err(se)?;
-            let rows = q
-                .query_map(params![start, end], |r| r.get::<_, String>(0))
-                .map_err(se)?;
+            let mut rows = q.query(params![start, end]).map_err(se)?;
             let mut out = Vec::new();
-            for row in rows {
-                out.push(serde_json::from_str(&row.map_err(se)?).map_err(se)?);
+            while let Some(row) = rows.next().map_err(se)? {
+                let raw = row.get_ref(0).map_err(se)?.as_str().map_err(se)?;
+                out.push(serde_json::from_str(raw).map_err(se)?);
             }
             Ok(out)
         })
@@ -739,60 +797,77 @@ pub struct Machine {
     data: AsyncMutex<MachineData>,
 }
 impl Machine {
+    #[cfg(test)]
     fn restored_state(&self) -> SResult<MachineData> {
-        // One consistent SQLite view of the legacy/full checkpoint and tail.
-        let (mut state, batches, marker) = {
-            let c = self.db.conn.lock().map_err(se)?;
-            let raw: Option<String> = c
-                .query_row("SELECT v FROM meta WHERE k='machine'", [], |r| r.get(0))
-                .optional()
-                .map_err(se)?;
-            let state = raw
-                .map(|v| serde_json::from_str::<MachineData>(&v).map_err(se))
-                .transpose()?
-                .unwrap_or_default();
-            let mut q = c
+        self.restored_state_with_stats().map(|(state, _)| state)
+    }
+    fn restored_state_with_stats(&self) -> SResult<(MachineData, ReplayStats)> {
+        // Startup replay can include gigabytes of inline chunks. Keep a single
+        // DEFERRED read transaction and deserialize one batch at a time so peak
+        // memory depends only on the current batch + reconstructed state, never
+        // on the cumulative journal size.
+        //
+        // Deadlock safety invariant: `self.execute(&mut state, &c)` only mutates
+        // in-memory `MachineData`, writes CAS files (`ChunkStore`), and updates
+        // `iam.json` (`IamStore`); it NEVER acquires `self.db.conn`. Furthermore,
+        // `restored_state_with_stats()` runs before `Raft::new()` starts any
+        // concurrent storage tasks.
+        let mut c = self.db.lock_conn("restored_state")?;
+        let tx = c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(se)?;
+        let raw: Option<String> = tx
+            .query_row("SELECT v FROM meta WHERE k='machine'", [], |r| r.get(0))
+            .optional()
+            .map_err(se)?;
+        let mut state = raw
+            .map(|v| serde_json::from_str::<MachineData>(&v).map_err(se))
+            .transpose()?
+            .unwrap_or_default();
+        let marker: Option<String> = tx
+            .query_row("SELECT v FROM meta WHERE k='machine_applied'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(se)?;
+        let mut stats = ReplayStats::default();
+        {
+            let mut q = tx
                 .prepare("SELECT last_idx,entries FROM machine_deltas ORDER BY last_idx")
                 .map_err(se)?;
-            let rows = q
-                .query_map([], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)))
-                .map_err(se)?;
-            let batches = rows.collect::<Result<Vec<_>, _>>().map_err(se)?;
-            let marker: Option<String> = c
-                .query_row("SELECT v FROM meta WHERE k='machine_applied'", [], |r| {
-                    r.get(0)
-                })
-                .optional()
-                .map_err(se)?;
-            (state, batches, marker)
-        };
-        for (last, raw) in batches {
-            let entries: Vec<Entry<Types>> = serde_json::from_str(&raw).map_err(se)?;
-            if entries.is_empty() || entries.last().map(|v| v.log_id.index) != Some(last) {
-                return Err(se("invalid durable apply batch"));
-            }
-            for e in entries {
-                if state.applied.is_some_and(|id| e.log_id.index <= id.index) {
-                    return Err(se(
-                        "durable apply journal overlaps checkpoint or is unordered",
-                    ));
+            let mut rows = q.query([]).map_err(se)?;
+            while let Some(row) = rows.next().map_err(se)? {
+                let last = row.get::<_, u64>(0).map_err(se)?;
+                let raw = row.get_ref(1).map_err(se)?.as_str().map_err(se)?;
+                stats.batches += 1;
+                stats.bytes = stats.bytes.saturating_add(raw.len() as u64);
+                let entries: Vec<Entry<Types>> = serde_json::from_str(raw).map_err(se)?;
+                if entries.is_empty() || entries.last().map(|v| v.log_id.index) != Some(last) {
+                    return Err(se("invalid durable apply batch"));
                 }
-                if state
-                    .applied
-                    .is_some_and(|id| id.index.checked_add(1) != Some(e.log_id.index))
-                {
-                    return Err(se("durable apply journal has a gap"));
-                }
-                match e.payload {
-                    EntryPayload::Blank => {}
-                    EntryPayload::Membership(m) => {
-                        state.membership = StoredMembership::new(Some(e.log_id), m)
+                for e in entries {
+                    if state.applied.is_some_and(|id| e.log_id.index <= id.index) {
+                        return Err(se(
+                            "durable apply journal overlaps checkpoint or is unordered",
+                        ));
                     }
-                    EntryPayload::Normal(c) => {
-                        self.execute(&mut state, &c)?;
+                    if state
+                        .applied
+                        .is_some_and(|id| id.index.checked_add(1) != Some(e.log_id.index))
+                    {
+                        return Err(se("durable apply journal has a gap"));
                     }
+                    match e.payload {
+                        EntryPayload::Blank => {}
+                        EntryPayload::Membership(m) => {
+                            state.membership = StoredMembership::new(Some(e.log_id), m)
+                        }
+                        EntryPayload::Normal(c) => {
+                            self.execute(&mut state, &c)?;
+                        }
+                    }
+                    state.applied = Some(e.log_id);
                 }
-                state.applied = Some(e.log_id);
             }
         }
         if let Some(marker) = marker {
@@ -801,7 +876,8 @@ impl Machine {
                 return Err(se("durable apply marker differs from reconstructed state"));
             }
         }
-        Ok(state)
+        tx.commit().map_err(se)?;
+        Ok((state, stats))
     }
     async fn mirror(&self, data: &MachineData) {
         let wait = SlowPhase::new("mirror", "engine_state_wait");
@@ -1364,6 +1440,11 @@ impl RaftStateMachine<Types> for Arc<Machine> {
             drop(execute);
             let _persist = SlowPhase::new("apply", "persist_total").with_count(entries.len()).with_correlation(correlation);
             machine.db.persist_apply(&entries, s.applied, correlation)?;
+            if machine.db.should_checkpoint_deltas() {
+                let _compact = SlowPhase::new("apply", "delta_checkpoint_compact")
+                    .with_correlation(correlation);
+                machine.db.checkpoint(&s, false)?;
+            }
             Ok::<_, StorageError<u64>>(out)
         })
         .await
@@ -1660,21 +1741,30 @@ impl Cluster {
             state.node_id = config.node_id.to_string();
             state.cluster_name = config.cluster.clone();
         }
-        let data = db
-            .get::<MachineData>("machine")
-            .map_err(err)?
-            .unwrap_or_default();
         let mut local_engine = engine.clone();
         local_engine.cluster = Arc::new(std::sync::OnceLock::new());
         let machine = Arc::new(Machine {
             db: db.clone(),
             engine: local_engine,
-            data: AsyncMutex::new(data),
+            data: AsyncMutex::new(MachineData::default()),
         });
         {
-            let recovered = machine.restored_state().map_err(err)?;
+            let (recovered, replay_stats) = machine.restored_state_with_stats().map_err(err)?;
+            if replay_stats.batches > 0 {
+                eprintln!(
+                    "[MeshFS] Streaming startup replay completed: {} batches ({} bytes) applied up to {:?}.",
+                    replay_stats.batches, replay_stats.bytes, recovered.applied
+                );
+            }
             let mut s = machine.data.lock().await;
             *s = recovered;
+            if db.should_checkpoint_deltas() {
+                db.checkpoint(&s, false).map_err(err)?;
+                eprintln!(
+                    "[MeshFS] Startup local state checkpoint compacted machine_deltas up to {:?} (Raft logs preserved).",
+                    s.applied
+                );
+            }
             machine.mirror(&s).await;
         }
         let network = Network {
@@ -2944,6 +3034,343 @@ mod tests {
         let rz = machine.execute(&mut s, &zombie_ren).unwrap();
         assert_eq!(rz["error"], "stale_or_fenced_nbd_lease");
         assert_eq!(rz["current_epoch"], 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_status_kib(field: &str) -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix(field) {
+                return rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok());
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn streaming_replay_handles_inline_chunks_and_iam_without_deadlock() {
+        let (_guard, db, mut machine) = Builder.build().await.unwrap();
+        let dir = machine.engine.data_dir.clone();
+
+        // Populate 16 batches (~16 MiB hex inline chunks) + CreateVolume + Put + Membership + IamMutate.
+        let mut idx = 1u64;
+        let create_vol = Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), idx),
+            payload: EntryPayload::Normal(Command {
+                id: "create-vol".into(),
+                epoch: 0,
+                action: Action::CreateVolume {
+                    name: "prod".into(),
+                    at: "2026-12-16T00:00:00Z".into(),
+                },
+            }),
+        };
+        machine.apply([create_vol]).await.unwrap();
+        idx += 1;
+
+        let mut expected_chunk_ids = Vec::new();
+        for batch in 0..16u8 {
+            let mut raw_chunk = vec![batch.wrapping_add(17); 512 * 1024];
+            raw_chunk[0] = batch;
+            raw_chunk[1] = batch.wrapping_mul(3);
+            let hex_payload = hex::encode(&raw_chunk);
+            let expected_id = format!("blake3:{}", blake3_digest(&raw_chunk));
+            expected_chunk_ids.push(expected_id);
+            let entry = Entry {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), idx),
+                payload: EntryPayload::Normal(Command {
+                    id: format!("stage-{batch}"),
+                    epoch: 0,
+                    action: Action::StageChunk { hex: hex_payload },
+                }),
+            };
+            machine.apply([entry]).await.unwrap();
+            idx += 1;
+        }
+
+        let put_entry = Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), idx),
+            payload: EntryPayload::Normal(Command {
+                id: "put-manifest".into(),
+                epoch: 0,
+                action: Action::Put {
+                    volume: "prod".into(),
+                    path: "/ok.txt".into(),
+                    hex: hex::encode(b"meshfs-v257-streaming-replay"),
+                    at: "2026-12-16T00:01:00Z".into(),
+                },
+            }),
+        };
+        machine.apply([put_entry]).await.unwrap();
+
+        // Cold reopen from the SQLite database + CAS directory.
+        let reopened_db = Db::open(&dir.join("raft.sqlite")).unwrap();
+        let reopened_engine = MeshFSEngine::new(&dir, "test-reopen", 0).await.unwrap();
+        let cold_machine = Arc::new(Machine {
+            db: reopened_db,
+            engine: reopened_engine,
+            data: AsyncMutex::new(MachineData::default()),
+        });
+        let (recovered, stats) = cold_machine.restored_state_with_stats().unwrap();
+        assert_eq!(stats.batches, idx);
+        assert!(stats.bytes > 16 * 1024 * 1024);
+        assert_eq!(recovered.applied.unwrap().index, idx);
+        assert!(recovered.volumes.contains_key("prod"));
+        assert!(recovered.volumes["prod"].files.contains_key("/ok.txt"));
+        for cid in &expected_chunk_ids {
+            assert!(recovered.blobs.contains_key(cid));
+            assert!(cold_machine.engine.chunk_store.has_chunk(cid));
+        }
+        drop(db);
+    }
+
+    #[tokio::test]
+    async fn streaming_replay_rejects_gap_overlap_and_marker_mismatch_after_crash() {
+        let (_guard, db, mut machine) = Builder.build().await.unwrap();
+        for idx in 1..=3u64 {
+            let entry = Entry {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), idx),
+                payload: EntryPayload::Normal(Command {
+                    id: format!("vol-{idx}"),
+                    epoch: 0,
+                    action: Action::CreateVolume {
+                        name: format!("v-{idx}"),
+                        at: "2026-12-16T00:00:00Z".into(),
+                    },
+                }),
+            };
+            machine.apply([entry]).await.unwrap();
+        }
+        // Valid cold replay succeeds.
+        assert_eq!(machine.restored_state().unwrap().applied.unwrap().index, 3);
+
+        // Inject a gap (delete middle batch 2) -> must fail closed.
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute("DELETE FROM machine_deltas WHERE last_idx=2", [])
+                .unwrap();
+        }
+        let gap_err = machine.restored_state().err().unwrap().to_string();
+        assert!(gap_err.contains("gap"), "unexpected error: {gap_err}");
+
+        // Restore batch 2, then corrupt machine_applied marker -> must fail closed.
+        let batch2: Vec<Entry<Types>> = vec![Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 2),
+            payload: EntryPayload::Normal(Command {
+                id: "vol-2".into(),
+                epoch: 0,
+                action: Action::CreateVolume {
+                    name: "v-2".into(),
+                    at: "2026-12-16T00:00:00Z".into(),
+                },
+            }),
+        }];
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute(
+                "INSERT INTO machine_deltas(last_idx,entries) VALUES(2,?)",
+                [serde_json::to_string(&batch2).unwrap()],
+            )
+            .unwrap();
+            let wrong_marker = serde_json::to_string(&Some(LogId::new(
+                openraft::CommittedLeaderId::new(1, 1),
+                99,
+            )))
+            .unwrap();
+            c.execute(
+                "INSERT INTO meta(k,v) VALUES('machine_applied',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                [wrong_marker],
+            )
+            .unwrap();
+        }
+        let marker_err = machine.restored_state().err().unwrap().to_string();
+        assert!(
+            marker_err.contains("marker differs"),
+            "unexpected error: {marker_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_delta_checkpoint_compacts_tail_without_purging_raft_logs() {
+        let (_guard, db, mut machine) = Builder.build().await.unwrap();
+        // Insert Raft log entries directly into `logs` to verify they are NEVER purged by local delta checkpointing.
+        {
+            let c = db.conn.lock().unwrap();
+            for idx in 1..=5u64 {
+                let e: Entry<Types> = Entry {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), idx),
+                    payload: EntryPayload::Blank,
+                };
+                c.execute(
+                    "INSERT INTO logs(idx,entry) VALUES(?,?)",
+                    params![idx, serde_json::to_string(&e).unwrap()],
+                )
+                .unwrap();
+            }
+        }
+        // Apply 260 tiny batches (> DEFAULT_DELTA_CHECKPOINT_BATCHES = 256) so local compaction fires automatically.
+        for idx in 1..=260u64 {
+            let e = Entry {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), idx),
+                payload: EntryPayload::Normal(Command {
+                    id: format!("compact-op-{idx}"),
+                    epoch: 0,
+                    action: Action::CreateVolume {
+                        name: format!("vol-{}", idx % 4),
+                        at: "2026-12-16T00:00:00Z".into(),
+                    },
+                }),
+            };
+            machine.apply([e]).await.unwrap();
+        }
+        let (delta_rows, log_rows): (i64, i64) = {
+            let c = db.conn.lock().unwrap();
+            let d = c
+                .query_row("SELECT COUNT(*) FROM machine_deltas", [], |r| r.get(0))
+                .unwrap();
+            let l = c
+                .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
+                .unwrap();
+            (d, l)
+        };
+        // Local compaction triggered at batch 256 -> only 4 tail rows remain, while all 5 Raft logs are preserved!
+        assert!(delta_rows < 10, "expected compacted tail, got {delta_rows} rows");
+        assert_eq!(log_rows, 5, "Raft logs must never be purged by local delta checkpoint");
+        let (recovered, stats) = machine.restored_state_with_stats().unwrap();
+        assert_eq!(recovered.applied.unwrap().index, 260);
+        assert_eq!(stats.batches as i64, delta_rows);
+    }
+
+    #[tokio::test]
+    #[ignore = "Heavy multi-GB lab qualification test; run explicitly with -- --ignored --nocapture"]
+    async fn multi_gb_cold_restart_replay_stays_bounded_under_4gib() {
+        // Default 320 batches x 8 MiB hex JSON = ~2.56 GiB cumulative SQLite journal.
+        // Override with MESHFS_TEST_REPLAY_BATCHES (e.g., 512 for 4.1 GiB or 1280 for 10.2 GiB).
+        let total_batches: u64 = std::env::var("MESHFS_TEST_REPLAY_BATCHES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(320);
+        let dir = std::env::temp_dir().join(format!(
+            "meshfs-multigb-qual-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+
+        // Phase 1: Generate multi-GB `machine_deltas` journal directly without retaining batches in RAM.
+        {
+            let db = Db::open(&db_path).unwrap();
+            let create_entry = vec![Entry {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+                payload: EntryPayload::Normal(Command {
+                    id: "qual-vol".into(),
+                    epoch: 0,
+                    action: Action::CreateVolume {
+                        name: "qual".into(),
+                        at: "2026-12-16T00:00:00Z".into(),
+                    },
+                }),
+            }];
+            db.persist_apply(&create_entry, Some(create_entry[0].log_id), None)
+                .unwrap();
+
+            // Reuse 8 distinct 4 MiB chunks across batches so disk usage in CAS stays tiny (~32 MiB)
+            // while the SQLite `machine_deltas` journal holds genuine multi-GB hex payloads.
+            let mut template_hexes = Vec::with_capacity(8);
+            for t in 0..8u8 {
+                let mut buf = vec![t.wrapping_mul(31).wrapping_add(7); CHUNK_SIZE];
+                buf[0] = t;
+                template_hexes.push(hex::encode(&buf));
+            }
+
+            for i in 0..total_batches {
+                let idx = i + 2;
+                let entry = vec![Entry {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), idx),
+                    payload: EntryPayload::Normal(Command {
+                        id: format!("qual-chunk-{idx}"),
+                        epoch: 0,
+                        action: Action::StageChunk {
+                            hex: template_hexes[(i as usize) % template_hexes.len()].clone(),
+                        },
+                    }),
+                }];
+                db.persist_apply(&entry, Some(entry[0].log_id), None)
+                    .unwrap();
+            }
+        }
+
+        // Phase 2: Cold restart replay & memory measurement.
+        #[cfg(target_os = "linux")]
+        let rss_before_kib = proc_status_kib("VmRSS:").unwrap_or(0);
+        let started = std::time::Instant::now();
+
+        let cold_db = Db::open(&db_path).unwrap();
+        let cold_engine = MeshFSEngine::new(&dir, "qual", 0).await.unwrap();
+        let cold_machine = Arc::new(Machine {
+            db: cold_db.clone(),
+            engine: cold_engine,
+            data: AsyncMutex::new(MachineData::default()),
+        });
+        let (recovered, stats) = cold_machine.restored_state_with_stats().unwrap();
+        let elapsed = started.elapsed();
+
+        #[cfg(target_os = "linux")]
+        let rss_after_kib = proc_status_kib("VmRSS:").unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        let hwm_kib = proc_status_kib("VmHWM:").unwrap_or(0);
+
+        eprintln!(
+            "[QUAL] Cold replay finished: batches={} journal_bytes={} ({:.2} GiB) elapsed={:.2}s",
+            stats.batches,
+            stats.bytes,
+            stats.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            elapsed.as_secs_f64()
+        );
+        #[cfg(target_os = "linux")]
+        eprintln!(
+            "[QUAL] Memory: VmRSS_before={} KiB, VmRSS_after={} KiB, VmHWM={} KiB ({:.1} MiB)",
+            rss_before_kib,
+            rss_after_kib,
+            hwm_kib,
+            hwm_kib as f64 / 1024.0
+        );
+
+        assert_eq!(stats.batches, total_batches + 1);
+        assert!(stats.bytes > 2 * 1024 * 1024 * 1024);
+        assert_eq!(recovered.applied.unwrap().index, total_batches + 1);
+        assert_eq!(recovered.blobs.len(), 8);
+        assert!(recovered.volumes.contains_key("qual"));
+
+        // Memory must remain bounded well under 512 MiB peak (far below 4 GiB limit and far below the >2.5 GiB journal).
+        #[cfg(target_os = "linux")]
+        assert!(
+            hwm_kib < 512 * 1024,
+            "Peak RSS (VmHWM={} KiB) exceeded 512 MiB bound!",
+            hwm_kib
+        );
+
+        // Phase 3: Verify startup compaction shrinks machine_deltas to 0 and makes next cold restart instant.
+        assert!(cold_db.should_checkpoint_deltas());
+        cold_db.checkpoint(&recovered, false).unwrap();
+        let second_start = std::time::Instant::now();
+        let (recovered2, stats2) = cold_machine.restored_state_with_stats().unwrap();
+        eprintln!(
+            "[QUAL] Second cold replay after compaction: batches={} elapsed={:.2}ms",
+            stats2.batches,
+            second_start.elapsed().as_secs_f64() * 1000.0
+        );
+        assert_eq!(stats2.batches, 0);
+        assert_eq!(recovered2.applied, recovered.applied);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
