@@ -32,7 +32,7 @@ chmod 0755 "${BUILD_DIR}"
 mkdir -p -m 0755 "${BUILD_DIR}/DEBIAN"
 mkdir -p -m 0755 "${BUILD_DIR}/usr" "${BUILD_DIR}/usr/bin" "${BUILD_DIR}/usr/lib" \
   "${BUILD_DIR}/usr/lib/systemd" "${BUILD_DIR}/usr/lib/systemd/system"
-mkdir -p -m 0755 "${BUILD_DIR}/etc" "${BUILD_DIR}/var" "${BUILD_DIR}/var/lib"
+mkdir -p -m 0755 "${BUILD_DIR}/etc" "${BUILD_DIR}/etc/logrotate.d" "${BUILD_DIR}/etc/systemd" "${BUILD_DIR}/etc/systemd/journald.conf.d" "${BUILD_DIR}/var" "${BUILD_DIR}/var/lib" "${BUILD_DIR}/var/log" "${BUILD_DIR}/var/log/meshfs"
 mkdir -p -m 0700 "${BUILD_DIR}/etc/meshfs" "${BUILD_DIR}/etc/meshfs/instances"
 mkdir -p -m 0700 "${BUILD_DIR}/var/lib/meshfs"
 mkdir -p -m 0700 "${BUILD_DIR}/var/lib/meshfs/chunks"
@@ -68,8 +68,33 @@ chmod 0600 "${BUILD_DIR}/etc/meshfs/config.json"
 # 3. DEBIAN/conffiles
 cat << 'EOF' > "${BUILD_DIR}/DEBIAN/conffiles"
 /etc/meshfs/config.json
+/etc/logrotate.d/podmesh-meshfs
+/etc/systemd/journald.conf.d/meshfs-retention.conf
 EOF
 chmod 0644 "${BUILD_DIR}/DEBIAN/conffiles"
+
+# 3b. Logrotate & systemd-journald retention drop-ins
+cat << 'EOF' > "${BUILD_DIR}/etc/logrotate.d/podmesh-meshfs"
+/var/log/meshfs/*.log /var/lib/meshfs/*.log /var/lib/meshfs/raft/*.log {
+    daily
+    rotate 7
+    maxsize 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+EOF
+cat << 'EOF' > "${BUILD_DIR}/etc/systemd/journald.conf.d/meshfs-retention.conf"
+[Journal]
+SystemMaxUse=200M
+SystemKeepFree=1G
+SystemMaxFileSize=32M
+MaxRetentionSec=14day
+Compress=yes
+EOF
+chmod 0644 "${BUILD_DIR}/etc/logrotate.d/podmesh-meshfs" "${BUILD_DIR}/etc/systemd/journald.conf.d/meshfs-retention.conf"
 
 # 4. Debian 13 usrmerge systemd unit (/usr/lib/systemd/system/meshfs.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
