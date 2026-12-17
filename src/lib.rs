@@ -1,7 +1,7 @@
 //! MeshFS — Distributed CAS Filesystem and Engine for PodMesh and Proxmox VE
 //!
 //! Provides:
-//! - Content-Addressable Storage (CAS) with 4MB SHA-256 chunking
+//! - Content-Addressable Storage (CAS) with fixed 4 MiB BLAKE3 chunks
 //! - Multi-backend storage driver (ZFS, Btrfs, LVM Thin, POSIX) with kernel `ioctl(FICLONE)` zero-copy reflink
 //! - Merkle Tree deterministic diffing and validation
 //! - Instant Copy-on-Write snapshots capturing DAG states

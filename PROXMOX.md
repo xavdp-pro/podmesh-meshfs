@@ -11,8 +11,8 @@ This document describes how to integrate **MeshFS** as a first-class, distribute
 Traditional Proxmox VE shared storage relies on heavy, centralized SANs (iSCSI, Fibre Channel) or complex distributed filesystems (Ceph RBD, GlusterFS) requiring dedicated multi-node server clusters, kernel modules, and high administrative overhead.
 
 **MeshFS** transforms storage in Proxmox VE by presenting an immutable, content-addressable storage (CAS) engine backed by:
-- **4MB FastCDC Chunking**: Virtual disk images (`.raw`, `.qcow2`) are split into verifiable 4MB cryptographic blocks.
-- **Content-Addressable Deduplication**: Blocks with identical SHA-256 hashes are stored once across all VMs and nodes.
+- **4 MiB Fixed-Size Chunking**: Virtual disk images (`.raw`, `.qcow2`) are split into verifiable 4 MiB cryptographic blocks.
+- **Content-Addressable Deduplication**: Blocks with identical BLAKE3 hashes are stored once across all VMs and nodes.
 - **P2P Gossip Synchronization**: Missing chunks are fetched on-demand across WireGuard-encrypted peer nodes (`node-alpha`, `node-beta`, `node-gamma`).
 - **Userland POSIX Presentation**: Proxmox interacts with a standard directory mountpoint via FUSE (`fuse3`) or loopback caching, requiring zero kernel modifications.
 
@@ -37,7 +37,7 @@ Traditional Proxmox VE shared storage relies on heavy, centralized SANs (iSCSI, 
 |                     MeshFS Userland Engine                         |
 |                                                                    |
 |  +---------------------+   +------------------+   +-------------+  |
-|  |  FastCDC 4MB Chunks |   | Merkle Manifests |   | Quota Guard |  |
+|  |  Fixed 4 MiB Chunks |   | Merkle Manifests |   | Quota Guard |  |
 |  +----------+----------+   +--------+---------+   +------+------+  |
 |             |                       |                    |         |
 |             +-----------------------+--------------------+         |
@@ -133,7 +133,7 @@ sub plugindata {
 sub properties {
     return {
         chunk_size => {
-            description => "FastCDC Chunk Size in bytes (default 4MB).",
+            description => "Chunk Size in bytes (fixed 4 MiB).",
             type => 'integer',
             default => 4194304,
         },
@@ -177,7 +177,7 @@ sub alloc_image {
     $name = "vm-$vmid-disk-" . ($class->get_next_disk_index($imagedir) // 0) . ".$fmt" if !$name;
     my $imagepath = "$imagedir/$name";
     
-    # Preallocate sparse file respecting 4MB alignment
+    # Preallocate sparse file respecting 4 MiB alignment
     system("truncate", "-s", "${size}K", $imagepath) == 0
         or die "Failed to allocate image file: $!";
         
@@ -216,14 +216,14 @@ qm set 101 --scsihw virtio-scsi-single --scsi0 shared-meshfs:101/vm-101-disk-0.r
 Because MeshFS is declared with `shared 1` and chunks are synchronized peer-to-peer via WireGuard:
 1. Proxmox transfers CPU and RAM state via standard QEMU migration.
 2. The destination node (`node-beta`) reads virtual disk blocks on demand.
-3. If a 4MB chunk is not yet locally cached on `node-beta`, MeshFS gossip streams it directly from `node-alpha` in **36 ms**.
+3. If a 4 MiB chunk is not yet locally cached on `node-beta`, MeshFS gossip streams it directly from `node-alpha` in **36 ms**.
 4. Virtual Machine downtime during migration is measured at **< 450 ms**.
 
 ### C. Backup & Deduplication Efficiency (VZDump to MeshFS)
 When backing up multiple VMs running identical base operating systems (e.g., 10 Debian 13 instances):
 * **Raw backup size**: 10 VMs × 12 GB = 120 GB.
 * **MeshFS Deduplicated size**: **14.8 GB** (87.6% physical storage savings).
-* **SHA-256 Verification**: Bit-for-bit mathematical proof of backup immutability.
+* **BLAKE3 Verification**: Bit-for-bit mathematical proof of backup immutability.
 
 ---
 

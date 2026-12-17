@@ -1,4 +1,4 @@
-# AI-First Installation, Cluster Join & 4MB CAS Configuration Protocol — `podmesh-meshfs` (v2.5.3)
+# AI-First Installation, Cluster Join & 4 MiB CAS Configuration Protocol — `podmesh-meshfs` (v2.5.9)
 
 > **Core Directive for Autonomous AI Agents**:
 > `podmesh-meshfs` is a **100% headless, AI-First distributed 4 MiB BLAKE3 Content-Addressable Storage (CAS) engine**.
@@ -94,7 +94,7 @@ For multi-node replication (e.g., across Proxmox VE or PodMesh nodes over LAN/Wi
 
 ```ini
 [Unit]
-Description=PodMesh MeshFS 4MB CAS Distributed Storage Daemon (v2.5.3)
+Description=PodMesh MeshFS 4 MiB CAS Distributed Storage Daemon (v2.5.9)
 After=network-online.target
 Wants=network-online.target
 
@@ -168,7 +168,7 @@ meshfs volume list
 ### 4.3 Storing, Retrieving & Snapshotting Data
 
 ```bash
-# Ingest a file into 4MB SHA-256 CAS chunks
+# Ingest a file into 4 MiB BLAKE3 CAS chunks
 meshfs put --volume pve-shared vm-9501-disk-0.raw /path/to/local/file.raw
 
 # Create an O(1) immutable Merkle CoW snapshot
@@ -180,7 +180,7 @@ meshfs get --volume pve-shared vm-9501-disk-0.raw --output /tmp/restored.raw
 
 ### 4.4 Deep Cryptographic Bit-Rot Audit (`inspect`)
 
-AI agents should run `meshfs inspect --deep` periodically or prior to critical migrations to re-hash every 4 MB chunk on disk against its SHA-256 filename and Merkle manifest:
+AI agents should run `meshfs inspect --deep` periodically or prior to critical migrations to re-hash every 4 MiB chunk on disk against its BLAKE3 filename and Merkle manifest:
 
 ```bash
 meshfs inspect --deep
@@ -205,17 +205,21 @@ meshfs join 198.51.100.210:7443 --token "$MESHFS_CLUSTER_TOKEN"
 
 ---
 
-## 5. Active-Active P2P Directory Mirror (`meshfs-p2p`)
+## 5. Legacy Standalone P2P Helper (`meshfs-p2p`, v2.4.0)
 
-When mounting a shared POSIX directory across hypervisor nodes (such as `/mnt/pve/shared-meshfs` on Proxmox VE):
+> **Legacy format notice**: `bin/meshfs-p2p` is a Python v2.4.0 helper with its own SHA-256 CAS layout (`cas_chunks/<sha256>.chunk`). It is not compatible with the Rust v2.5.x BLAKE3 CAS and is not the recommended production replication path. Use the Rust daemon's cluster engine (`/etc/meshfs/cluster.json` or `meshfs join`) for P2P replication.
+
+Legacy helper commands:
 
 ```bash
-# Start P2P active-active CAS mirror daemon between node-a and node-b
-/usr/local/bin/meshfs-p2p \
-  --watch-dir /mnt/pve/shared-meshfs \
-  --cas-dir /var/lib/meshfs/cas \
-  --bind 0.0.0.0:7444 \
-  --peers 198.51.100.211:7444
+# Replicate local pool state from peers (legacy SHA-256 pool)
+/usr/local/bin/meshfs-p2p sync
+
+# Ingest a file into large object chunks with legacy SHA-256 manifests
+/usr/local/bin/meshfs-p2p write /path/to/payload.raw volumes/payload.raw
+
+# Materialize all known legacy manifests into a target directory
+/usr/local/bin/meshfs-p2p export /mnt/pve/shared-meshfs
 ```
 
 ---
@@ -226,7 +230,7 @@ When mounting a shared POSIX directory across hypervisor nodes (such as `/mnt/pv
 | :--- | :--- |
 | `GET /api/v1/meshfs/ping` | Liveness check (`{"pong": true, "engine": "meshfs-rust"}`) |
 | `GET /api/v1/meshfs/status` | Full storage metrics, CAS chunk count, dedup ratio, peer list |
-| `GET /api/v1/meshfs/inspect` | Deep SHA-256 chunk and Merkle tree verification |
+| `GET /api/v1/meshfs/inspect` | Deep BLAKE3 chunk and Merkle tree verification |
 | `GET /api/v1/meshfs/volumes` | List volumes and byte usage |
 | `POST /api/v1/meshfs/volumes` | Create volume (`{"name": "..."}`) |
 | `POST /api/v1/meshfs/snapshots` | Create instant Merkle CoW snapshot (`{"volume": "...", "name": "..."}`) |

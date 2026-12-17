@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """
-MeshFS P2P Replicated Engine v2.4.0 (Pure Peer-to-Peer Storage Engine)
+MeshFS P2P Replicated Engine v2.4.0 (Legacy Pure Peer-to-Peer Storage Engine)
+
+LEGACY FORMAT NOTICE:
+    This standalone Python script uses its own legacy SHA-256 CAS layout
+    (`cas_chunks/<sha256>.chunk`) and SHA-256 manifests. It is NOT compatible
+    with the Rust v2.5.x BLAKE3 CAS (`<chunks_dir>/<prefix>/<hash>`, no
+    `.chunk` suffix, `blake3:<hex>` Merkle roots). Kept for legacy v2.4.x pools.
 - Cluster: 3 Nodes on appliance cluster host (198.51.100.246)
     Node 1: 198.51.100.140 (meshfs-p2p-node1)
     Node 2: 198.51.100.143 (meshfs-p2p-node2)
     Node 3: 198.51.100.142 (meshfs-p2p-node3)
 - Features:
-    * 4MB CAS chunking + SHA-256 Merkle root computation
+    * Legacy 4 MiB CAS chunking + SHA-256 Merkle root computation
     * Full P2P broadcast & multi-threaded chunk replication
     * Dynamic manifest replication & remote peer manifest pulling
     * Automatic self-healing (sync) & parity audits
@@ -38,7 +44,7 @@ REMOTE_POOL_DIR = "/var/lib/meshfs-pool"
 REMOTE_CAS_DIR = f"{REMOTE_POOL_DIR}/cas_chunks"
 REMOTE_META_DIR = f"{REMOTE_POOL_DIR}/meta"
 
-CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB FastCDC default chunk size
+CHUNK_SIZE = 4 * 1024 * 1024  # Legacy 4 MiB fixed-size chunk
 
 class MeshFSP2PEngine:
     def __init__(self, my_ip=None):
@@ -127,7 +133,7 @@ class MeshFSP2PEngine:
                 print(f"  [OFFLINE] {peer['name']} ({peer['host']}) - UNREACHABLE")
 
     def write_file(self, source_path, target_rel_path):
-        """Slices into 4MB CAS chunks, stores locally, broadcasts chunks & manifest to peers"""
+        """Slices into legacy 4 MiB SHA-256 CAS chunks, stores locally, broadcasts chunks & manifest to peers"""
         if not os.path.exists(source_path):
             raise FileNotFoundError(f"Source file {source_path} not found")
 

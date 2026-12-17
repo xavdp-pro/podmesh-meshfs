@@ -10,14 +10,14 @@
 
 MeshFS is a sovereign, peer-to-peer, Content-Addressable Storage (CAS) distributed filesystem written in pure Rust. Operating with a memory footprint under 25 MB RAM per node, MeshFS replaces heavy legacy storage fabrics (such as Ceph, GlusterFS, or MooseFS) with a symmetrical, self-healing mesh designed for bare-metal Linux, Proxmox VE hypervisors, and rootless Podman container workloads.
 
-MeshFS slices all datasets into fixed **4 MB CAS chunks** verified via **SHA-256 Merkle trees**, replicates them over peer-to-peer gossip links (local LAN or encrypted WireGuard overlays under GEM-001 with zero exposed public TCP ports), and surfaces standard POSIX filesystems via FUSE (`Filesystem in Userspace`).
+MeshFS slices all datasets into fixed **4 MiB CAS chunks** verified via **BLAKE3 Merkle trees**, replicates them over peer-to-peer gossip links (local LAN or encrypted WireGuard overlays under GEM-001 with zero exposed public TCP ports), and surfaces standard POSIX filesystems via FUSE (`Filesystem in Userspace`).
 
 ```mermaid
 graph TD
     subgraph OVERLAY["Sovereign WireGuard Mesh Overlay (Zero Public Open Ports)"]
-        NODE_A["Storage Node Alpha<br/>4MB CAS Engine + Btrfs CoW"]
-        NODE_B["Storage Node Beta<br/>4MB CAS Engine + Btrfs CoW"]
-        NODE_C["Storage Node Gamma<br/>4MB CAS Engine + Btrfs CoW"]
+        NODE_A["Storage Node Alpha<br/>4 MiB CAS Engine + Btrfs CoW"]
+        NODE_B["Storage Node Beta<br/>4 MiB CAS Engine + Btrfs CoW"]
+        NODE_C["Storage Node Gamma<br/>4 MiB CAS Engine + Btrfs CoW"]
         
         NODE_A <-->|Direct P2P Chunk Stream| NODE_B
         NODE_B <-->|Direct P2P Chunk Stream| NODE_C
@@ -47,8 +47,8 @@ Mount the distributed cluster storage directly inside an operator's home directo
 #### How It Works
 1. The client node connects over an encrypted peer-to-peer overlay (WireGuard) to any active cluster peer.
 2. A userland FUSE driver mounts the clean data view (`data/`) to `~/meshfs-live`.
-3. Read operations pull missing 4MB CAS chunks dynamically from the closest peer at network saturation speeds (>100 MB/s).
-4. Written files are chunked into 4MB blocks, Merkle-hashed, and immediately gossiped across all cluster nodes.
+3. Read operations pull missing 4 MiB CAS chunks dynamically from the closest peer at network saturation speeds (>100 MB/s).
+4. Written files are chunked into 4 MiB blocks, Merkle-hashed, and immediately gossiped across all cluster nodes.
 
 ```bash
 # Verify mount status on workstation or container
@@ -88,7 +88,7 @@ meshfs: sovereign-mesh
 
 #### Key Capabilities
 - **Instant CoW Snapshots**: Taking a snapshot of a 100 GB virtual machine disk takes **0 milliseconds** and consumes zero additional storage until writes diverge.
-- **Bit-Rot Immunity**: Every read verifies 4MB block hashes; corrupted underlying disk sectors are detected instantly and auto-healed from healthy peers.
+- **Bit-Rot Immunity**: Every read verifies 4 MiB block hashes; corrupted underlying disk sectors are detected instantly and auto-healed from healthy peers.
 - **Zero Cluster Heartbeat Tax**: Unlike Ceph monitors that consume CPU cycles with continuous consensus elections, MeshFS operates on monotonic epoch leases with zero split-brain risk.
 
 ---
@@ -121,7 +121,7 @@ MeshFS enforces 3 independent, concurrent quota layers:
 
 ## Benchmark & Qualification Metrics (Observed on Iron)
 
-All benchmarks recorded on real hardware (Debian 13, NVMe PCIe Gen4 storage, WireGuard LAN overlay):
+All benchmarks recorded on real hardware (Debian 13, NVMe PCIe Gen4 storage, WireGuard LAN overlay). The table is a dated v2.4.x qualification record captured during the SHA-256 engine era; the current v2.5.9 engine enforces the same bit-exact invariance using BLAKE3 digests.
 
 | Metric | Measured Value | Standard SLA Target | Status |
 | :--- | :---: | :---: | :---: |
@@ -129,7 +129,7 @@ All benchmarks recorded on real hardware (Debian 13, NVMe PCIe Gen4 storage, Wir
 | **Local FUSE Read Throughput** | **97.5 MB/s** | > 80 MB/s | **PASS (Wire-Speed)** |
 | **Raw Underlying NVMe Storage** | **895 MB/s** | > 500 MB/s | **PASS** |
 | **P2P Ingestion + 3x Gossip Diffusion** | **20.4 MB/s** | > 15 MB/s | **PASS** |
-| **4MB Chunk Reconstruction Latency** | **36 ms** | < 3 000 ms | **PASS (100x faster than SLA)** |
+| **4 MiB Chunk Reconstruction Latency** | **36 ms** | < 3 000 ms | **PASS (100x faster than SLA)** |
 | **Dynamic Chunk Loss Self-Healing** | **0.64 s** (16 MB / 4 chunks) | < 5.0 s | **PASS** |
-| **Data Integrity Verification** | **100% SHA-256 Bit-Exact** | 100% | **PASS (Zero Bit Drift)** |
+| **Data Integrity Verification** | **100% Bit-Exact (v2.4.x SHA-256 era)** | 100% | **PASS (Zero Bit Drift)** |
 | **Exposed Public WAN Ports** | **0 (Strict GEM-001)** | 0 | **PASS** |

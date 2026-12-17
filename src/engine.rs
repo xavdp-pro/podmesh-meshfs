@@ -1,5 +1,5 @@
 //! MeshFS Engine — Core State and Concurrency Controller
-//! Coordinates storage drivers, 4MB CAS chunking, Merkle DAG tracking,
+//! Coordinates storage drivers, 4 MiB CAS chunking, Merkle DAG tracking,
 //! volume isolation, and peer node synchronization.
 
 use crate::chunk::{blake3_digest, verify_cas_digest, ChunkRef, ChunkStore, CHUNK_SIZE};
@@ -690,7 +690,7 @@ impl MeshFSEngine {
         Ok(())
     }
 
-    /// Stores a file into a volume, splitting it into 4MB CAS chunks.
+    /// Stores a file into a volume, splitting it into 4 MiB CAS chunks.
     /// Consults `SentinelEngine` before mutating canonical state ("Fork-on-Alert").
     pub async fn put_file(
         &self,

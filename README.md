@@ -2,13 +2,13 @@
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
 > **Universal Multi-Platform (Linux + Windows + macOS + Proxmox VE + Kubernetes CSI + iSCSI + TrueNAS + Synology + Podman) 4 MiB Content-Addressable & Distributed Storage Engine.**  
-> *Sovereign alternative to CephFS: atomic chunk reception, FastCDC / BLAKE3, 64 KiB NBD & RFC 3720 iSCSI block disks, Merkle Copy-on-Write snapshots, ACL-free default MeshIAM, 15-day offline Merkle catch-up, and WireGuard Dual-Hub P2P replication without Single Point of Failure (SPOF).*
+> *Sovereign alternative to CephFS: atomic chunk reception, fixed 4 MiB / BLAKE3, 64 KiB NBD & RFC 3720 iSCSI block disks, Merkle Copy-on-Write snapshots, ACL-free default MeshIAM, 15-day offline Merkle catch-up, and WireGuard Dual-Hub P2P replication without Single Point of Failure (SPOF).*
 
 ---
 
 ## Technical Documentation & Guides
 
-- **[🤖 AI-First Installation & Configuration (`AI_INSTALL_AND_CONFIG.md`)](AI_INSTALL_AND_CONFIG.md)**: Deterministic headless installation, cluster bootstrap, Unix socket IPC, and 4 MB CAS operations for AI agents (zero web UI required).
+- **[🤖 AI-First Installation & Configuration (`AI_INSTALL_AND_CONFIG.md`)](AI_INSTALL_AND_CONFIG.md)**: Deterministic headless installation, cluster bootstrap, Unix socket IPC, and 4 MiB CAS operations for AI agents (zero web UI required).
 - **[Genesis Story](GENESIS.md)**: How solving immutable container backup in PMBS birthed MeshFS.
 - **[Use Cases & Benchmarks](USE_CASES.md)**: FUSE Workstation mount, Rootless Podman, LXC containers, and live NVMe/WireGuard benchmarks.
 - **[Proxmox VE Integration](PROXMOX.md)**: Complete guide to using MeshFS as a shared storage plugin for KVM virtual machines and LXC on Proxmox VE 8.x/9.x.
@@ -33,17 +33,17 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ## Overview
 
-`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Transitioning from the experimental v2.5.3 demonstrator to **v2.5.6 universal multi-storage architecture**, it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
+`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Built on the original v2.5.3 demonstrator and now at **v2.5.9 universal multi-storage architecture**, it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
 
 ### Key Capabilities
 
 - **Universal Multi-Platform Support**: Seamless integration across Proxmox VE hypervisors, TrueNAS CORE/SCALE, Synology DSM, Windows Server / Hyper-V, and bare-metal Linux Podman nodes.
-- **Atomic Chunk Ingestion & FastCDC / BLAKE3**: Content-Defined Chunking (FastCDC) with BLAKE3 cryptographic verification and atomic staging, eliminating write tearing and achieving wire-speed throughput.
-- **4 MB Content-Addressable Storage (CAS)**: Automatic chunk-level deduplication across volumes, virtual machine disks, container rootfs trees, and backups.
+- **Atomic Chunk Ingestion & Fixed 4 MiB / BLAKE3**: Fixed-size 4 MiB chunking with BLAKE3 cryptographic verification and atomic staging, eliminating write tearing and achieving wire-speed throughput.
+- **4 MiB Content-Addressable Storage (CAS)**: Automatic chunk-level deduplication across volumes, virtual machine disks, container rootfs trees, and backups.
 - **Cryptographic Merkle Tree Snapshots**: Instantaneous Copy-on-Write (CoW) snapshots sealed by a cryptographic Merkle root guaranteeing bit-exact integrity.
 - **Dual Execution Modes**:
   1. **Native Rust Daemon (`meshfs`)**: High-performance Rust binary (< 8 MB RAM) providing a FUSE POSIX filesystem (`fuser`), OpenRaft consensus (`openraft` + `rusqlite`), kernel `FICLONE` zero-copy reflinks, Unix Domain Socket IPC, and an HTTP REST API on port `7443`.
-  2. **Pure Peer-to-Peer Engine (`bin/meshfs-p2p`)**: Zero-central-server P2P chunk replication over mutually authenticated WireGuard Dual-Hub mesh topology without SPOF.
+  2. **Legacy Standalone P2P Script (`bin/meshfs-p2p`, v2.4.0)**: Zero-central-server P2P chunk replication helper with its own legacy SHA-256 CAS format (not format-compatible with the Rust v2.5.x BLAKE3 CAS). Canonical P2P replication is served by the Rust daemon's cluster engine.
 - **Native Ecosystem Integrations**: Pairs seamlessly with [`podmesh-meshsql`](https://github.com/xavdp-pro/podmesh-meshsql) (`v2.6.0` 1-to-N P2P Distributed SQL Engine backed by 64 KiB BLAKE3 CAS differential snapshots) and [`podmesh-meshsql-node`](https://github.com/xavdp-pro/podmesh-meshsql-node) (`v2.6.0` zero-dependency `@podmesh/meshsql` Node.js ESM SDK), [`podmesh-meshfs-s3`](https://github.com/xavdp-pro/podmesh-meshfs-s3) (`v2.5.6` Thin-Provisioned & Shared Account Quotas), [`podmesh-pve-plugin`](https://github.com/xavdp-pro/podmesh-pve-plugin) (Proxmox VE 8/9), [`podmesh-csi`](https://github.com/xavdp-pro/podmesh-csi) (Kubernetes/Nomad CSI v1.9), [`podmesh-iscsi`](https://github.com/xavdp-pro/podmesh-iscsi) (VMware ESXi / Hyper-V iSCSI target), [`podmesh-windows-mount`](https://github.com/xavdp-pro/podmesh-windows-mount), [`podmesh-macos-mount`](https://github.com/xavdp-pro/podmesh-macos-mount), and [`podmesh-pmbs`](https://github.com/xavdp-pro/podmesh-pmbs).
 
 ---
@@ -57,7 +57,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 |     Pure Rust Daemon (meshfs)     |    Standalone P2P (meshfs-p2p)    |
 |                                   |                                   |
 |  - FUSE POSIX Mount (src/fuse.rs) |  - WireGuard Dual-Hub (No SPOF)   |
-|  - REST API :7443 (src/server.rs) |  - FastCDC / BLAKE3 & 4MB CAS     |
+|  - REST API :7443 (src/server.rs) |  - Fixed 4 MiB / BLAKE3 & CAS    |
 |  - OpenRaft Log (src/cluster.rs)  |  - Atomic Chunk Reception Engine  |
 |  - Merkle CoW (src/merkle.rs)     |  - Multi-Platform Storage Fabrics |
 |  - FICLONE Reflink (src/engine.rs)|  - Podman Volume Export           |
@@ -65,7 +65,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
                                     |
                                     v
 +-----------------------------------------------------------------------+
-|             Canonical 4 MB BLAKE3 CAS Pool & Merkle Store            |
+|             Canonical 4 MiB BLAKE3 CAS Pool & Merkle Store          |
 |          /var/lib/meshfs/chunks/<prefix>/<blake3> & meta/<root>.json  |
 +-----------------------------------------------------------------------+
 ```
@@ -78,7 +78,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/main.rs` | Binary entrypoint and runtime dispatcher |
 | `src/cli.rs` | Command-line interface parser (`clap`) |
 | `src/engine.rs` | Core storage engine, atomic writes, and `FICLONE` reflink execution |
-| `src/chunk.rs` | 4 MB content-addressable chunking and SHA-256 verification |
+| `src/chunk.rs` | 4 MiB content-addressable chunking and BLAKE3 verification |
 | `src/merkle.rs` | Cryptographic Merkle tree construction and snapshot verification |
 | `src/fuse.rs` | FUSE POSIX filesystem implementation (`fuser` ABI 7.31) |
 | `src/cluster.rs` | OpenRaft distributed consensus and peer replication |
@@ -87,7 +87,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/live.rs` | Live migration and streaming volume synchronization |
 | `src/storage.rs` | Local disk layout and SQLite metadata persistence |
 | `src/volume.rs` | Logical volume lifecycle and quota management |
-| `bin/meshfs-p2p` | Standalone Peer-to-Peer CAS replication engine for LAN clusters & Podman |
+| `bin/meshfs-p2p` | Legacy v2.4.0 Peer-to-Peer script (SHA-256 CAS format, separate from Rust v2.5.x BLAKE3 CAS) |
 | `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.5.9_amd64.deb`) |
 
 ---
@@ -147,22 +147,19 @@ meshfs mount --data-dir /var/lib/meshfs --mountpoint /mnt/pve/meshfs
 meshfs status --socket /var/lib/meshfs/meshfs.sock
 ```
 
-### Standalone Peer-to-Peer Mode (`bin/meshfs-p2p`)
+### Legacy Standalone Peer-to-Peer Script (`bin/meshfs-p2p`, v2.4.0)
 
-`meshfs-p2p` enables direct machine-to-machine CAS replication across a LAN mesh without any central server:
+> **Legacy format notice**: this Python helper predates the Rust BLAKE3 CAS. It uses a separate SHA-256 layout (`cas_chunks/<sha256>.chunk`) and cannot share chunks or manifests with the Rust v2.5.x daemon. For production P2P replication, use the Rust `meshfs` cluster engine.
 
 ```bash
 # Install on each peer node
 sudo install -m 0755 bin/meshfs-p2p /usr/local/bin/meshfs-p2p
 
-# Ingest a file into 4 MB CAS chunks and replicate in parallel to all peers
+# Ingest a file into legacy 4 MiB SHA-256 chunks and replicate in parallel to peers
 meshfs-p2p write /path/to/payload.raw volumes/vm-100-disk-0.raw
 
-# Reassemble a file on any peer from its SHA-256 Merkle root (pulling missing chunks via P2P)
-meshfs-p2p read <merkle_root_sha256> /path/to/restored.raw
-
-# Mount CAS chunks directly inside a Podman container
-podman run --rm -v /var/lib/meshfs/chunks:/data:ro alpine ls -la /data
+# Reassemble a file on any peer from its legacy SHA-256 root (pulling missing chunks via P2P)
+meshfs-p2p read <legacy_sha256_merkle_root> /path/to/restored.raw
 ```
 
 ---
@@ -179,8 +176,8 @@ The MeshFS daemon exposes a JSON REST API consumed by `podmesh`, [`podmesh-pve-p
 | `GET` | `/api/v1/meshfs/snapshots` | Lists immutable Merkle CoW snapshots across volumes. |
 | `POST` | `/api/v1/meshfs/snapshots` | Creates an instantaneous Merkle tree snapshot for a volume. |
 | `POST` | `/api/v1/meshfs/snapshots/delete` | Deletes a snapshot and garbage-collects unreferenced chunks. |
-| `GET` | `/api/v1/meshfs/chunks/:sha256` | Retrieves and verifies a 4 MB CAS chunk by its SHA-256 digest. |
-| `PUT` | `/api/v1/meshfs/chunks/:sha256` | Uploads a 4 MB CAS chunk with mandatory SHA-256 verification. |
+| `GET` | `/api/v1/meshfs/cas/chunk/:hash` | Retrieves and verifies a 4 MiB CAS chunk by its BLAKE3 digest. |
+| `POST` | `/api/v1/meshfs/cas/chunk/:hash` | Uploads a 4 MiB CAS chunk with mandatory BLAKE3 verification. |
 
 ---
 

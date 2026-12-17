@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-MeshFS Cryptographic Qualification Harness:
-- CAS 4MB FastCDC Chunk Encryption & Decryption
+MeshFS Cryptographic Qualification Harness (LEGACY v2.4.x SHA-256 FORMAT):
+- Legacy CAS 4 MiB chunk encryption & decryption
 - Convergent Deduplication (HMAC-SHA256 Derivation)
 - AES-256-GCM & ChaCha20-Poly1305 AEAD Ciphers
 - Shannon Entropy Forensic Measurement (>= 7.999 bits/byte)
@@ -9,6 +9,12 @@ MeshFS Cryptographic Qualification Harness:
 - Bit-for-bit SHA-256 Round-Trip Integrity
 - Fail-Closed Cryptographic Tamper Resistance (Bit-Flip Detection)
 - Physical CAS Disk Artifact Verification
+
+LEGACY NOTICE:
+    This harness is a historical v2.4.x proof that uses SHA-256 digests and a
+    `.chunk` CAS path layout. It is NOT a description of the current Rust
+    v2.5.9 engine (fixed 4 MiB BLAKE3 CAS at `<chunks_dir>/<prefix>/<hash>`).
+    HMAC-SHA256 remains a legitimate protocol primitive in its own right.
 """
 
 import os
@@ -40,8 +46,8 @@ def main():
     print(f"    Master Secret Length : {len(cluster_secret)} bytes")
     print(f"    HMAC Algorithm       : HMAC-SHA256 (RFC 2104)")
 
-    # 2. Generate 4MB Structured Test Data (simulating a database / VM raw disk chunk)
-    print(f"\n[2] GENERATING 4MB STRUCTURED CAS TEST CHUNK:")
+    # 2. Generate 4 MiB Structured Test Data (simulating a database / VM raw disk chunk)
+    print(f"\n[2] GENERATING 4 MiB STRUCTURED CAS TEST CHUNK:")
     magic_header = b"EXT4_SUPERBLOCK_0xEF53_PROXMOX_SOVEREIGN_SYSTEM_DISK_" * 512
     db_records = b"RECORD_ID=1001_USER=admin_PASS_HASH=$6$rounds=656000$saltsalt$meshfs_secret_data_" * 8000
     filler = b"\x00" * (4 * 1024 * 1024 - len(magic_header) - len(db_records))
@@ -74,7 +80,7 @@ def main():
 
     entropy_aes = shannon_entropy(encrypted_aes)
     sha256_aes = hashlib.sha256(encrypted_aes).hexdigest()
-    print(f"    Ciphertext Size      : {len(encrypted_aes):,} bytes (4MB + 16 bytes Poly/GCM tag)")
+    print(f"    Ciphertext Size      : {len(encrypted_aes):,} bytes (4 MiB + 16 bytes Poly/GCM tag)")
     print(f"    Encryption Time      : {t_enc_aes:.2f} ms ({speed_enc_aes:.1f} MB/s)")
     print(f"    Ciphertext SHA-256   : {sha256_aes}")
     print(f"    Ciphertext Entropy   : {entropy_aes:.6f} bits/byte (White Noise Invariant >= 7.999)")

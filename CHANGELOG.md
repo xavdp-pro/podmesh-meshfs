@@ -11,6 +11,7 @@ All notable changes to `podmesh-meshfs` are documented in this file.
 - **Multi-instance Docker plugin isolation (`src/cli.rs`, `src/main.rs`, `packaging/build-deb-meshfs.sh`)**: Added `--disable-docker-plugin` / `MESHFS_DISABLE_DOCKER_PLUGIN=1` (enabled by default in `meshfs@.service`) so secondary instances never overwrite `/run/docker/plugins/meshfs.sock` or `/etc/docker/plugins/meshfs.spec`.
 - **Accurate CLI version reporting (`src/cli.rs`)**: Replaced hardcoded `"2.5.4"` with `env!("CARGO_PKG_VERSION")` so `meshfs --version` always matches the package release.
 - **Hardened `DEBIAN/postinst` & `meshfs@.service` (`packaging/build-deb-meshfs.sh`)**: Removed legacy `rm -f /etc/systemd/system/meshfs.service` to preserve administrator-owned units; switched upgrade restarts to validated, deduplicated Bash arrays with `systemctl try-restart` and `ConditionPathExists=/etc/meshfs/instances/%i.env`.
+- **Documentation and contract drift remediation (`LAW.md`, `INTENT.md`, `AGENTS.md`, `README.md`, `AI_INSTALL_AND_CONFIG.md`, `PROXMOX.md`, `USE_CASES.md`, `GENESIS.md`, `LINEAGE.md`, `src/*`, `packaging/build-deb-meshfs.sh`, `examples/`)**: Aligned normative and product documentation with the actual BLAKE3 fixed 4 MiB CAS contract, real `/api/v1/meshfs/cas/chunk/:hash` routes, and canonical `2.5.9` version; explicitly marked `bin/meshfs-p2p` (v2.4.0) and `examples/meshfs_crypto_proof.py` as legacy SHA-256 formats rather than current engine behavior.
 
 ## [2.5.8] — 2026-12-16
 

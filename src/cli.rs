@@ -15,7 +15,7 @@ pub const DEFAULT_SOCKET: &str = "/var/lib/meshfs/meshfs.sock";
     author = "Xavier DP <xavier@xavdp.pro>",
     version = env!("CARGO_PKG_VERSION"),
     about = "MeshFS — Ultra-lightweight Sovereign Distributed Filesystem for PodMesh & Proxmox VE",
-    long_about = "MeshFS operates autonomously from 1 node to N nodes with zero Ceph dependencies.\nSplits files into immutable 4MB CAS SHA-256 chunks, manages Merkle trees and provides instant CoW snapshots."
+    long_about = "MeshFS operates autonomously from 1 node to N nodes with zero Ceph dependencies.\nSplits files into immutable 4 MiB BLAKE3 CAS chunks, manages Merkle trees and provides instant CoW snapshots."
 )]
 pub struct Cli {
     /// Enable verbose debug logging (or set RUST_LOG=debug)
@@ -49,7 +49,7 @@ pub enum Commands {
     /// Create or manage instant Merkle CoW snapshots
     Snapshot(SnapshotArgs),
 
-    /// Store a file into MeshFS (4MB CAS chunked)
+    /// Store a file into MeshFS (4 MiB CAS chunked)
     Put(PutArgs),
 
     /// Retrieve a file from MeshFS
@@ -382,7 +382,7 @@ pub struct InspectArgs {
     #[arg(short, long)]
     pub volume: Option<String>,
 
-    /// Perform full SHA-256 byte re-hash of every CAS chunk on disk
+    /// Perform full BLAKE3 byte re-hash of every CAS chunk on disk
     #[arg(short = 's', long, default_value_t = true)]
     pub deep: bool,
 

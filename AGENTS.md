@@ -14,7 +14,7 @@
 
 ## Mandatory Rules for Agents
 
-1. **Preserve `LAW.md` Invariants**: Never weaken 4 MB SHA-256 chunk verification, atomic temp-to-final file writes, Merkle root verification, POSIX attribute fidelity, or P2P convergence.
+1. **Preserve `LAW.md` Invariants**: Never weaken 4 MiB BLAKE3 chunk verification, atomic temp-to-final file writes, Merkle root verification, POSIX attribute fidelity, or P2P convergence.
 2. **Public vs. Lab Split**: Product code and generic documentation go here (`xavdp-pro/podmesh-meshfs`). Qualification evidence, timing benchmarks, and lab-specific incident/cycle reports go to `xavdp-pro/podmesh-meshfs-lab`.
 3. **Build & Verification**:
    - Check Rust compilation with `cargo check` and `cargo test`.

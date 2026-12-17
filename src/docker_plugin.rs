@@ -5,7 +5,7 @@
 //!   `podman volume create --driver meshfs -o size=50M my-vol`
 //!   `podman run --rm -v my-vol:/data alpine sh -c "echo sovereign > /data/hello.txt"`
 //!
-//! On `Mount`, the volume's files are materialized from the 4 MiB SHA-256 CAS pool into `/var/lib/meshfs/mounts/<name>`.
+//! On `Mount`, the volume's files are materialized from the 4 MiB BLAKE3 CAS pool into `/var/lib/meshfs/mounts/<name>`.
 //! On `Unmount`, all created/modified files in `/var/lib/meshfs/mounts/<name>` are automatically chunked back into
 //! `/var/lib/meshfs/chunks/` and sealed into the volume's Merkle tree.
 

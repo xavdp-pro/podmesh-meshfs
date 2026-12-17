@@ -99,7 +99,7 @@ chmod 0644 "${BUILD_DIR}/etc/logrotate.d/podmesh-meshfs" "${BUILD_DIR}/etc/syste
 # 4. Debian 13 usrmerge systemd unit (/usr/lib/systemd/system/meshfs.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 [Unit]
-Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Daemon (v2.5.9)
+Description=PodMesh MeshFS Pure Rust 4 MiB CAS Distributed Filesystem Daemon (v2.5.9)
 After=network-online.target local-fs.target
 Wants=network-online.target
 
@@ -127,7 +127,7 @@ chmod 0644 "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 # 4b. Multi-instance systemd template (/usr/lib/systemd/system/meshfs@.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs@.service"
 [Unit]
-Description=PodMesh MeshFS Pure Rust 4MB CAS Distributed Filesystem Instance (%i, v2.5.9)
+Description=PodMesh MeshFS Pure Rust 4 MiB CAS Distributed Filesystem Instance (%i, v2.5.9)
 After=network-online.target local-fs.target
 Wants=network-online.target
 ConditionPathExists=/etc/meshfs/instances/%i.env
@@ -170,9 +170,9 @@ Depends: libc6 (>= 2.36), systemd, fuse3
 Recommends: podmesh-pve-plugin (>= 2.5.3), python3
 Maintainer: Xavier DP <xavier@xavdp.pro>
 Homepage: https://meshfs.xavdp.pro
-Description: PodMesh MeshFS — Pure Rust 4MB CAS Distributed Filesystem (v2.5.9)
+Description: PodMesh MeshFS — Pure Rust 4 MiB CAS Distributed Filesystem (v2.5.9)
  Ultra-lightweight distributed and peer-to-peer filesystem operating seamlessly
- from 1 standalone node up to N-node clusters. Features 4 MiB SHA-256 Content
+ from 1 standalone node up to N-node clusters. Features 4 MiB BLAKE3 Content
  Addressable Storage (CAS), Merkle Copy-on-Write snapshots, Unix Domain Socket
  IPC, FUSE POSIX mounting, and Zero-Transit synergy with PodMesh Backup Server.
 EOF

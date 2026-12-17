@@ -1,5 +1,5 @@
 //! CAS (Content-Addressable Storage) Chunk Store for MeshFS
-//! Splits data into immutable 4MB chunks indexed by their BLAKE3 digests.
+//! Splits data into immutable 4 MiB chunks indexed by their BLAKE3 digests.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -9,7 +9,7 @@ use std::sync::{
     Arc,
 };
 
-pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB canonical chunks
+pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB canonical chunks
 
 /// Computes BLAKE3 digest string in lower hex (canonical CAS chunk digest for MeshFS v2.4+).
 pub fn blake3_digest(data: &[u8]) -> String {
@@ -223,7 +223,7 @@ impl ChunkStore {
             ));
         }
 
-        // Verify cryptographic hash on read (BLAKE3 primary, SHA-256 legacy compatibility)
+        // Verify cryptographic hash on read (BLAKE3 is the only chunk digest algorithm)
         let expected = Self::normalize_id(chunk_id);
         if !verify_cas_digest(&buffer, expected) {
             let actual = blake3_digest(&buffer);
