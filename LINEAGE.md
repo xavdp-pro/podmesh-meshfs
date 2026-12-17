@@ -1,9 +1,9 @@
 # Lineage — podmesh-meshfs
 
-## Sovereign CAS, MeshIAM & Universal Multi-Storage Engine — v2.5.9 (2026-12-16)
+## Sovereign CAS, MeshIAM & Universal Multi-Storage Engine — v2.8.9 (2026-12-17)
 
-- **Current Version**: `2.5.9`
-- **Release Date**: `2026-12-16`
+- **Current Version**: `2.8.9`
+- **Release Date**: `2026-12-17`
 - **Extraction Origin (v2.4.1)**: Extracted from [`xavdp-pro/podmesh`](https://github.com/xavdp-pro/podmesh) (`crates/meshfs/` and `packaging/meshfs/`) together with the qualified standalone P2P engine (`bin/meshfs-p2p`) following the **SHAPER PHOENIX** modular separation architecture.
 - **Companion Lab Repository**: [`xavdp-pro/podmesh-meshfs-lab`](https://github.com/xavdp-pro/podmesh-meshfs-lab) (private)
 - **Related Ecosystem Components**:
@@ -41,3 +41,6 @@
 11. **v2.5.9 — GPT-6.3 Astra & Meta Muse Council Hardening**:
     - Protected Raft-staged CAS blobs from GC, made local compaction failures non-fatal with backoff, isolated the Docker plugin for secondary instances, and aligned CLI version reporting with `Cargo.toml`.
     - Completed BLAKE3 / fixed 4 MiB documentation, packaging, and legacy P2P marker remediation.
+12. **v2.8.9 — Declared Version Correction**:
+    - Corrected the declared package version from `2.5.9` to `2.8.9` across `Cargo.toml`, `Cargo.lock`, documentation, examples, and packaging.
+    - No engine behavior or CAS format change; the 2.5.9 binary and Debian artifact remain historical until a 2.8.9 build is produced.

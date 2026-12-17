@@ -1,4 +1,4 @@
-# AI-First Installation, Cluster Join & 4 MiB CAS Configuration Protocol — `podmesh-meshfs` (v2.5.9)
+# AI-First Installation, Cluster Join & 4 MiB CAS Configuration Protocol — `podmesh-meshfs` (v2.8.9)
 
 > **Core Directive for Autonomous AI Agents**:
 > `podmesh-meshfs` is a **100% headless, AI-First distributed 4 MiB BLAKE3 Content-Addressable Storage (CAS) engine**.
@@ -94,7 +94,7 @@ For multi-node replication (e.g., across Proxmox VE or PodMesh nodes over LAN/Wi
 
 ```ini
 [Unit]
-Description=PodMesh MeshFS 4 MiB CAS Distributed Storage Daemon (v2.5.9)
+Description=PodMesh MeshFS 4 MiB CAS Distributed Storage Daemon (v2.8.9)
 After=network-online.target
 Wants=network-online.target
 

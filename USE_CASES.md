@@ -121,7 +121,7 @@ MeshFS enforces 3 independent, concurrent quota layers:
 
 ## Benchmark & Qualification Metrics (Observed on Iron)
 
-All benchmarks recorded on real hardware (Debian 13, NVMe PCIe Gen4 storage, WireGuard LAN overlay). The table is a dated v2.4.x qualification record captured during the SHA-256 engine era; the current v2.5.9 engine enforces the same bit-exact invariance using BLAKE3 digests.
+All benchmarks recorded on real hardware (Debian 13, NVMe PCIe Gen4 storage, WireGuard LAN overlay). The table is a dated v2.4.x qualification record captured during the SHA-256 engine era; the current v2.8.9 engine enforces the same bit-exact invariance using BLAKE3 digests.
 
 | Metric | Measured Value | Standard SLA Target | Status |
 | :--- | :---: | :---: | :---: |

@@ -13,7 +13,7 @@ MeshFS Cryptographic Qualification Harness (LEGACY v2.4.x SHA-256 FORMAT):
 LEGACY NOTICE:
     This harness is a historical v2.4.x proof that uses SHA-256 digests and a
     `.chunk` CAS path layout. It is NOT a description of the current Rust
-    v2.5.9 engine (fixed 4 MiB BLAKE3 CAS at `<chunks_dir>/<prefix>/<hash>`).
+    v2.8.9 engine (fixed 4 MiB BLAKE3 CAS at `<chunks_dir>/<prefix>/<hash>`).
     HMAC-SHA256 remains a legitimate protocol primitive in its own right.
 """
 

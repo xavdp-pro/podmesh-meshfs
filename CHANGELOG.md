@@ -2,6 +2,12 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.8.9] — 2026-12-17
+
+### Changed (Declared Version Correction)
+- **Package version corrected to `2.8.9`**: Updated `Cargo.toml`, `Cargo.lock`, README, AI installation guide, use cases, lineage, examples, Windows installer, and Debian packaging from the previous `2.5.9` declaration to `2.8.9`.
+- **No engine behavior or CAS format change**: The BLAKE3 fixed 4 MiB CAS contract, HTTP routes, and Raft state machine are unchanged. Existing `2.5.9` binaries and `dist/podmesh-meshfs_2.5.9_amd64.deb` remain historical artifacts until a `2.8.9` build is produced and qualified.
+
 ## [2.5.9] — 2026-12-16
 
 ### Fixed (GPT-6.3 Astra & Meta Muse Council Counter-Review Hardening)
