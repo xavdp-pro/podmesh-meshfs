@@ -54,6 +54,49 @@ async fn main() -> ExitCode {
             error!("Kernel FUSE mount is Linux-specific; use podmesh-mount.exe (WinFsp Z:\\) on Windows or podmesh-macos-mount on macOS");
             return ExitCode::FAILURE;
         }
+        #[cfg(target_os = "linux")]
+        Commands::MountPosix(m) => {
+            let token = if let Some(path) = m.token_file {
+                match std::fs::read_to_string(&path) {
+                    Ok(s) => {
+                        let t = s.trim().to_string();
+                        if t.is_empty() { None } else { Some(t) }
+                    }
+                    Err(e) => {
+                        error!("failed to read --token-file {}: {}", path.display(), e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                m.token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            };
+            let uid = m.uid.unwrap_or_else(|| unsafe { libc::geteuid() });
+            let gid = m.gid.unwrap_or_else(|| unsafe { libc::getegid() });
+            let opts = meshfs::posix_fs::PosixMountOptions {
+                remote: m.remote,
+                volume: m.volume,
+                token,
+                cache_ram_bytes: m.cache_ram_mb.saturating_mul(1024 * 1024),
+                read_ahead_bytes: m.read_ahead_kb.saturating_mul(1024),
+                write_buffer_bytes: m.write_buffer_mb.saturating_mul(1024 * 1024),
+                retry_timeout: std::time::Duration::from_secs(m.retry_timeout_secs),
+                uid,
+                gid,
+                allow_other: m.allow_other,
+            };
+            return match std::thread::spawn(move || meshfs::posix_fs::mount_posix(opts, &m.mountpoint)).join() {
+                Ok(Ok(())) => ExitCode::SUCCESS,
+                other => {
+                    error!("mount-posix failed: {:?}", other);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        Commands::MountPosix(_m) => {
+            error!("mount-posix requires Linux FUSE (fuse3)");
+            return ExitCode::FAILURE;
+        }
         Commands::Daemon(d) => {
             info!(
                 cluster = %d.cluster,

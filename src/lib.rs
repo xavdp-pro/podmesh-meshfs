@@ -34,8 +34,11 @@ pub use volume::{Snapshot, Volume};
 pub mod live;
 pub mod iam;
 pub mod offline;
+pub mod posix_server;
 #[cfg(target_os = "linux")]
 pub mod fuse;
+#[cfg(target_os = "linux")]
+pub mod posix_fs;
 #[cfg(unix)]
 pub mod docker_plugin;
 #[cfg(unix)]

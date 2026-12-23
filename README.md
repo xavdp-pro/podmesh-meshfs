@@ -1,4 +1,4 @@
-# podmesh-meshfs (v2.8.9)
+# podmesh-meshfs (v2.9.0)
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
 > **Universal Multi-Platform (Linux + Windows + macOS + Proxmox VE + Kubernetes CSI + iSCSI + TrueNAS + Synology + Podman) 4 MiB Content-Addressable & Distributed Storage Engine.**  
@@ -33,7 +33,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ## Overview
 
-`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Built on the original v2.5.3 demonstrator and now at **v2.8.9 universal multi-storage architecture**, it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
+`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Built on the original v2.5.3 demonstrator and now at **v2.9.0 universal multi-storage architecture** (adding native Solo-mode hierarchical `RemotePosixFs` via `meshfs mount-posix`), it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
 
 ### Key Capabilities
 
@@ -74,13 +74,15 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 | Path | Description |
 | :--- | :--- |
-| `Cargo.toml` | Rust package manifest (`meshfs` v2.8.9) |
+| `Cargo.toml` | Rust package manifest (`meshfs` v2.9.0) |
 | `src/main.rs` | Binary entrypoint and runtime dispatcher |
 | `src/cli.rs` | Command-line interface parser (`clap`) |
 | `src/engine.rs` | Core storage engine, atomic writes, and `FICLONE` reflink execution |
 | `src/chunk.rs` | 4 MiB content-addressable chunking and BLAKE3 verification |
 | `src/merkle.rs` | Cryptographic Merkle tree construction and snapshot verification |
-| `src/fuse.rs` | FUSE POSIX filesystem implementation (`fuser` ABI 7.31) |
+| `src/fuse.rs` | Experimental flat-file FUSE POSIX filesystem (`fuser` ABI 7.31, Raft-backed) |
+| `src/posix_server.rs` | Hierarchical zero-hex binary POSIX REST API (`/api/v1/meshfs/posix/*`, Solo mode, per-file locking, CAS 4 MiB BLAKE3 commit) |
+| `src/posix_fs.rs` | Native Linux hierarchical FUSE client (`RemotePosixFs`, `meshfs mount-posix`, bounded RAM-only cache, zero client SSD spill) |
 | `src/cluster.rs` | OpenRaft distributed consensus and peer replication |
 | `src/server.rs` | Axum HTTP REST API server (`:7443`) |
 | `src/control.rs` | Unix Domain Socket (`meshfs.sock`) control plane |
@@ -88,7 +90,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/storage.rs` | Local disk layout and SQLite metadata persistence |
 | `src/volume.rs` | Logical volume lifecycle and quota management |
 | `bin/meshfs-p2p` | Legacy v2.4.0 Peer-to-Peer script (SHA-256 CAS format, separate from Rust v2.5.x BLAKE3 CAS) |
-| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.8.9_amd64.deb`) |
+| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.9.0_amd64.deb`) |
 
 ---
 
@@ -106,10 +108,10 @@ The compiled binary is generated at `target/release/meshfs`.
 
 ```bash
 ./packaging/build-deb-meshfs.sh
-sudo dpkg -i dist/podmesh-meshfs_2.8.9_amd64.deb
+sudo dpkg -i dist/podmesh-meshfs_2.9.0_amd64.deb
 ```
 
-> **Artifact note:** `dist/` currently contains the historical `podmesh-meshfs_2.5.9_amd64.deb`; run the builder to produce the `2.8.9` package before using the command above.
+> **Artifact note:** `dist/` ships the freshly built `podmesh-meshfs_2.9.0_amd64.deb` matching `Cargo.toml` and `meshfs --version`.
 
 This installs `/usr/bin/meshfs`, `/etc/meshfs/config.json`, the default `meshfs.service` unit (port `7443`), and the multi-instance systemd template `meshfs@.service`.
 

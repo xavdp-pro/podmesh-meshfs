@@ -56,6 +56,8 @@ pub enum Commands {
     Get(GetArgs),
     /// Mount an experimental flat-file volume (one writer per file).
     Mount(MountArgs),
+    /// Mount a remote hierarchical POSIX volume via native FUSE (RemotePosixFs, Solo & Cluster-safe)
+    MountPosix(MountPosixArgs),
     /// Universal CAS Mark-and-Sweep Garbage Collector across MeshFS, MeshFS-S3, and PMBS
     Gc(GcArgs),
     /// Manage logical volume quotas
@@ -588,6 +590,45 @@ pub enum AclSubcommand {
         #[arg(short, long, default_value = "http://127.0.0.1:7443")]
         remote: String,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct MountPosixArgs {
+    /// Remote MeshFS HTTP endpoint (e.g. http://192.168.2.100:7443)
+    #[arg(long)]
+    pub remote: String,
+    /// Target logical volume name on the remote MeshFS server
+    #[arg(long)]
+    pub volume: String,
+    /// Path to a file containing the Bearer token (0600 recommended)
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+    /// Optional Bearer token via environment variable
+    #[arg(long, env = "MESHFS_AUTH_TOKEN")]
+    pub token: Option<String>,
+    /// Bounded RAM-only read cache size in MiB (0 disables read cache; zero client SSD cache)
+    #[arg(long, default_value_t = 64)]
+    pub cache_ram_mb: usize,
+    /// Read-ahead block size in KiB for sequential streaming
+    #[arg(long, default_value_t = 4096)]
+    pub read_ahead_kb: usize,
+    /// Coalescing RAM write buffer size in MiB
+    #[arg(long, default_value_t = 4)]
+    pub write_buffer_mb: usize,
+    /// Automatic retry/reconnect timeout in seconds across network handoffs
+    #[arg(long, default_value_t = 30)]
+    pub retry_timeout_secs: u64,
+    /// Presented POSIX UID inside the mount (defaults to current UID)
+    #[arg(long)]
+    pub uid: Option<u32>,
+    /// Presented POSIX GID inside the mount (defaults to current GID)
+    #[arg(long)]
+    pub gid: Option<u32>,
+    /// Pass allow_other to FUSE (requires user_allow_other in /etc/fuse.conf)
+    #[arg(long)]
+    pub allow_other: bool,
+    /// Local mountpoint directory
+    pub mountpoint: PathBuf,
 }
 
 #[derive(Args, Debug)]

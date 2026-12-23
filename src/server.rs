@@ -8,7 +8,7 @@ use axum::{
     extract::{DefaultBodyLimit, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -196,6 +196,52 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
             post(commit_delta_handler),
         )
         .route("/api/v1/meshfs/files/delete", post(delete_file_handler))
+        // Hierarchical zero-hex binary POSIX API (Solo & Cluster-safe, RemotePosixFs)
+        .route(
+            "/api/v1/meshfs/posix/stat",
+            get(crate::posix_server::posix_stat_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/readdir",
+            get(crate::posix_server::posix_readdir_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/mkdir",
+            post(crate::posix_server::posix_mkdir_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/rmdir",
+            post(crate::posix_server::posix_rmdir_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/read",
+            get(crate::posix_server::posix_read_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/write",
+            put(crate::posix_server::posix_write_handler)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/meshfs/posix/truncate",
+            post(crate::posix_server::posix_truncate_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/fsync",
+            post(crate::posix_server::posix_fsync_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/unlink",
+            post(crate::posix_server::posix_unlink_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/rename",
+            post(crate::posix_server::posix_rename_handler),
+        )
+        .route(
+            "/api/v1/meshfs/posix/statfs",
+            get(crate::posix_server::posix_statfs_handler),
+        )
         // MeshIAM (Users, Groups, Folder/File ACLs — ACL-free by default!)
         .route("/api/v1/meshfs/iam/state", get(iam_state_handler))
         .route("/api/v1/meshfs/iam/mutate", post(iam_mutate_handler))
@@ -1790,6 +1836,13 @@ async fn nbd_bundle_download_handler(
 /// 1. `Authorization: Bearer <access_key>:<secret>` (verified against `MeshIAM` `secret_blake3`), or
 /// 2. HMAC-signed `X-MeshFS-Principal-Id` (from `meshfs-s3` gateway).
 /// Returns `Ok(None)` when no external principal credentials are sent (open/local call).
+pub(crate) fn resolve_iam_caller_pub(
+    engine: &MeshFSEngine,
+    headers: &HeaderMap,
+) -> Result<Option<String>, (StatusCode, &'static str)> {
+    resolve_iam_caller(engine, headers)
+}
+
 fn resolve_iam_caller(
     engine: &MeshFSEngine,
     headers: &HeaderMap,
