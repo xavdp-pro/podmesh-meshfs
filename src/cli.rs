@@ -354,6 +354,22 @@ pub struct DaemonArgs {
     /// (mandatory for secondary/multi-instance daemons co-hosted on the same machine)
     #[arg(long, env = "MESHFS_DISABLE_DOCKER_PLUGIN", default_value_t = false)]
     pub disable_docker_plugin: bool,
+
+    /// Built-in TLS 1.3 mode: `off` (default, v2.5.9 compatible), `self-signed` (auto ECDSA P-256), or `pem`
+    #[arg(long, env = "MESHFS_TLS_MODE", default_value = "off")]
+    pub tls_mode: String,
+
+    /// Optional PEM certificate path (used with --tls-mode pem or to override self-signed cert path)
+    #[arg(long, env = "MESHFS_TLS_CERT")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key path (used with --tls-mode pem or to override self-signed key path)
+    #[arg(long, env = "MESHFS_TLS_KEY")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Optional dedicated TLS 1.3 port (keeps --port plain HTTP for localhost/WireGuard/v2.5.9 clients)
+    #[arg(long, env = "MESHFS_TLS_PORT")]
+    pub tls_port: Option<u16>,
 }
 
 #[derive(Args, Debug)]
@@ -627,6 +643,12 @@ pub struct MountPosixArgs {
     /// Pass allow_other to FUSE (requires user_allow_other in /etc/fuse.conf)
     #[arg(long)]
     pub allow_other: bool,
+    /// Pinned TLS 1.3 server certificate SHA-256 fingerprint (`sha256:<64 hex chars>`) for https:// remotes
+    #[arg(long, env = "MESHFS_TLS_PIN")]
+    pub tls_pin: Option<String>,
+    /// Optional SSH-style Trust-On-First-Use for https:// remotes (fails closed on changed pin)
+    #[arg(long, default_value_t = false)]
+    pub tls_tofu: bool,
     /// Local mountpoint directory
     pub mountpoint: PathBuf,
 }

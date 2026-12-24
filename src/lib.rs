@@ -35,6 +35,7 @@ pub mod live;
 pub mod iam;
 pub mod offline;
 pub mod posix_server;
+pub mod tls;
 #[cfg(target_os = "linux")]
 pub mod fuse;
 #[cfg(target_os = "linux")]

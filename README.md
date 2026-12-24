@@ -1,4 +1,4 @@
-# podmesh-meshfs (v2.11.1)
+# podmesh-meshfs (v2.12.0)
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
 > **Universal Multi-Platform (Linux + Windows + macOS + Proxmox VE + Kubernetes CSI + iSCSI + TrueNAS + Synology + Podman) 4 MiB Content-Addressable & Distributed Storage Engine.**  
@@ -52,7 +52,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ```text
 +-----------------------------------------------------------------------+
-|                       podmesh-meshfs (v2.11.1)                        |
+|                       podmesh-meshfs (v2.12.0)                        |
 +-----------------------------------+-----------------------------------+
 |     Pure Rust Daemon (meshfs)     |    Standalone P2P (meshfs-p2p)    |
 |                                   |                                   |
@@ -74,7 +74,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 | Path | Description |
 | :--- | :--- |
-| `Cargo.toml` | Rust package manifest (`meshfs` v2.11.1) |
+| `Cargo.toml` | Rust package manifest (`meshfs` v2.12.0) |
 | `src/main.rs` | Binary entrypoint and runtime dispatcher |
 | `src/cli.rs` | Command-line interface parser (`clap`) |
 | `src/engine.rs` | Core storage engine, atomic writes, and `FICLONE` reflink execution |
@@ -90,7 +90,8 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/storage.rs` | Local disk layout and SQLite metadata persistence |
 | `src/volume.rs` | Logical volume lifecycle and quota management |
 | `bin/meshfs-p2p` | Legacy v2.4.0 Peer-to-Peer script (SHA-256 CAS format, separate from Rust BLAKE3 CAS) |
-| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.11.1_amd64.deb`) |
+| `src/tls.rs` | Built-in TLS 1.3 (`rustls` + `AES-128-GCM`), auto ECDSA P-256 identity, and SPKI/cert pinning (`--tls-pin`, `--tls-tofu`) |
+| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.12.0_amd64.deb`) |
 
 ---
 
@@ -108,10 +109,10 @@ The compiled binary is generated at `target/release/meshfs`.
 
 ```bash
 ./packaging/build-deb-meshfs.sh
-sudo dpkg -i dist/podmesh-meshfs_2.11.1_amd64.deb
+sudo dpkg -i dist/podmesh-meshfs_2.12.0_amd64.deb
 ```
 
-> **Artifact note:** `dist/` ships the freshly built `podmesh-meshfs_2.11.1_amd64.deb` matching `Cargo.toml`, `Cargo.lock`, and `meshfs --version`.
+> **Artifact note:** `dist/` ships the freshly built `podmesh-meshfs_2.12.0_amd64.deb` matching `Cargo.toml`, `Cargo.lock`, and `meshfs --version`.
 
 This installs `/usr/bin/meshfs`, `/etc/meshfs/config.json`, the default `meshfs.service` unit (port `7443`), and the multi-instance systemd template `meshfs@.service`.
 

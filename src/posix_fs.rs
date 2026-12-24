@@ -76,6 +76,8 @@ pub struct PosixMountOptions {
     pub uid: u32,
     pub gid: u32,
     pub allow_other: bool,
+    pub tls_pin: Option<String>,
+    pub tls_tofu: bool,
 }
 
 pub struct RemotePosixFs {
@@ -1053,16 +1055,23 @@ impl Filesystem for RemotePosixFs {
 }
 
 pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()> {
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(15))
         .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(15))
-        .build()
-        .map_err(io::Error::other)?;
+        .tcp_keepalive(Duration::from_secs(15));
+    if opts.remote.trim_start().starts_with("https://") {
+        let tls_cfg = crate::tls::build_pinned_client_config(
+            opts.tls_pin.as_deref(),
+            opts.tls_tofu,
+            &opts.remote,
+        )?;
+        builder = builder.use_preconfigured_tls(tls_cfg);
+    }
+    let client = builder.build().map_err(io::Error::other)?;
 
     let mut ino_to_path = BTreeMap::new();
     let mut path_to_ino = HashMap::new();

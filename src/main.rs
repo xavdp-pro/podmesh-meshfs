@@ -83,6 +83,8 @@ async fn main() -> ExitCode {
                 uid,
                 gid,
                 allow_other: m.allow_other,
+                tls_pin: m.tls_pin,
+                tls_tofu: m.tls_tofu,
             };
             return match std::thread::spawn(move || meshfs::posix_fs::mount_posix(opts, &m.mountpoint)).join() {
                 Ok(Ok(())) => ExitCode::SUCCESS,
@@ -157,20 +159,78 @@ async fn main() -> ExitCode {
             }
 
             let app = create_router(engine);
-            let addr = format!("0.0.0.0:{}", d.port);
-            let listener = match tokio::net::TcpListener::bind(&addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    error!("Failed to bind on {}: {}", addr, e);
+            let tls_mode = d.tls_mode.trim().to_ascii_lowercase();
+
+            if tls_mode == "off" {
+                let addr = format!("0.0.0.0:{}", d.port);
+                let listener = match tokio::net::TcpListener::bind(&addr).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        error!("Failed to bind on {}: {}", addr, e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                info!(address = %addr, "Listening on HTTP (Proxmox VE Plugin compatible at /api/v1/meshfs/*)");
+                if let Err(e) = axum::serve(listener, app).await {
+                    error!("HTTP server error: {}", e);
                     return ExitCode::FAILURE;
                 }
-            };
-
-            info!(address = %addr, "Listening on HTTP (Proxmox VE Plugin compatible at /api/v1/meshfs/*)");
-
-            if let Err(e) = axum::serve(listener, app).await {
-                error!("HTTP server error: {}", e);
-                return ExitCode::FAILURE;
+            } else {
+                let identity = match meshfs::tls::load_or_generate_identity(
+                    &d.data_dir,
+                    &tls_mode,
+                    d.tls_cert.as_deref(),
+                    d.tls_key.as_deref(),
+                ) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        error!("Failed to initialize TLS 1.3 identity: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let pin_str = format!("sha256:{}", identity.fingerprint_sha256);
+                if let Some(tls_port) = d.tls_port {
+                    let http_addr = format!("0.0.0.0:{}", d.port);
+                    let tls_addr = format!("0.0.0.0:{}", tls_port);
+                    let http_listener = match tokio::net::TcpListener::bind(&http_addr).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            error!("Failed to bind HTTP on {}: {}", http_addr, e);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let tls_listener = match tokio::net::TcpListener::bind(&tls_addr).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            error!("Failed to bind TLS 1.3 on {}: {}", tls_addr, e);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    info!(address = %http_addr, "Listening on plain HTTP (legacy/local compat)");
+                    info!(address = %tls_addr, tls_pin = %pin_str, "Listening on TLS 1.3 (AES-128-GCM, HTTP/1.1 keep-alive)");
+                    let http_app = app.clone();
+                    let http_task = tokio::spawn(async move { axum::serve(http_listener, http_app).await });
+                    let tls_res = meshfs::tls::serve_tls(tls_listener, app, identity.acceptor).await;
+                    http_task.abort();
+                    if let Err(e) = tls_res {
+                        error!("TLS 1.3 server error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                } else {
+                    let tls_addr = format!("0.0.0.0:{}", d.port);
+                    let tls_listener = match tokio::net::TcpListener::bind(&tls_addr).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            error!("Failed to bind TLS 1.3 on {}: {}", tls_addr, e);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    info!(address = %tls_addr, tls_pin = %pin_str, "Listening on TLS 1.3 ONLY (AES-128-GCM, HTTP/1.1 keep-alive)");
+                    if let Err(e) = meshfs::tls::serve_tls(tls_listener, app, identity.acceptor).await {
+                        error!("TLS 1.3 server error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
         }
 
