@@ -109,6 +109,20 @@ fn ensure_solo_mode(engine: &MeshFSEngine) -> Result<(), (StatusCode, &'static s
 static VOLUME_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
+/// Direct-to-CAS sequential streaming state (bypasses staging double-write/re-read/double-hash).
+struct PendingCasStream {
+    next_offset: u64,
+    chunks: Vec<ChunkRef>,
+    file_hasher: blake3::Hasher,
+    dirty_dirs: std::collections::HashSet<PathBuf>,
+}
+
+static CAS_STREAMS: OnceLock<Mutex<HashMap<(String, String), PendingCasStream>>> = OnceLock::new();
+
+fn cas_streams() -> &'static Mutex<HashMap<(String, String), PendingCasStream>> {
+    CAS_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn volume_lock(volume: &str) -> Arc<tokio::sync::Mutex<()>> {
     let table = VOLUME_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = table.lock().unwrap();
@@ -261,7 +275,8 @@ fn ensure_parent_dirs(engine: &MeshFSEngine, volume: &str, rel_path: &str) -> io
 }
 
 /// Materialize an existing CAS-backed file into the server staging file for fast in-place pwrite/truncate.
-/// Caller MUST hold `file_lock(volume, rel_path)`!
+/// Runs inside a detached task that owns `flock.lock_owned()` so client disconnect/timeout cannot
+/// release the lock while an older copy is still running (closing Opus 5.6 P0-2).
 async fn materialize_to_staging_locked(
     engine: &MeshFSEngine,
     volume: &str,
@@ -309,6 +324,53 @@ async fn materialize_to_staging_locked(
     .await
     .map_err(io::Error::other)??;
     Ok(spath_out)
+}
+
+/// Detached lock-owning materialize helper for client-facing handlers so disconnect cannot drop the lock mid-copy.
+async fn materialize_with_owned_lock(
+    engine: MeshFSEngine,
+    volume: String,
+    rel_path: String,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> io::Result<(PathBuf, tokio::sync::OwnedMutexGuard<()>)> {
+    let task = tokio::spawn(async move {
+        let res = materialize_to_staging_locked(&engine, &volume, &rel_path).await;
+        res.map(|p| (p, guard))
+    });
+    task.await.map_err(io::Error::other)?
+}
+
+/// Commit a direct-to-CAS `PendingCasStream` without re-reading or re-hashing chunks.
+async fn commit_cas_stream_locked(
+    engine: &MeshFSEngine,
+    volume: &str,
+    rel_path: &str,
+    stream: PendingCasStream,
+) -> io::Result<Inode> {
+    let dirty_dirs = stream.dirty_dirs;
+    tokio::task::spawn_blocking(move || crate::chunk::ChunkStore::sync_shard_dirs(dirty_dirs))
+        .await
+        .map_err(io::Error::other)??;
+    let digest = format!("blake3:{}", stream.file_hasher.finalize().to_hex());
+    let inode = Inode {
+        revision: 0,
+        path: rel_path.to_string(),
+        size: stream.next_offset,
+        digest,
+        chunks_count: stream.chunks.len(),
+        chunks: stream.chunks,
+        updated_at: now_rfc3339(),
+    };
+    ensure_parent_dirs(engine, volume, rel_path)?;
+    {
+        let mut state = engine.state.write().await;
+        let Some(vol) = state.volumes.get_mut(volume) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "volume not found"));
+        };
+        vol.insert_file(inode.clone());
+    }
+    engine.persist_state().await?;
+    Ok(inode)
 }
 
 /// Commit a server-side staging file into immutable 4 MiB BLAKE3 CAS chunks and update the volume manifest.
@@ -995,17 +1057,90 @@ pub async fn posix_write_handler(
     if let Err(e) = ensure_parent_dirs(&engine, &q.volume, &rel) {
         return io_err_response(e);
     }
-    let flock = file_lock(&q.volume, &rel);
-    let _guard = flock.lock().await;
-    let spath = match materialize_to_staging_locked(&engine, &q.volume, &rel).await {
-        Ok(p) => p,
-        Err(e) => return io_err_response(e),
-    };
     let written = body.len();
     let offset = q.offset;
     if offset.saturating_add(written as u64) > MAX_POSIX_FILE_SIZE {
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": "write exceeds maximum file size"}))).into_response();
     }
+    let flock = file_lock(&q.volume, &rel);
+    let guard = flock.lock_owned().await;
+
+    // Fast path: direct-to-CAS streaming for sequential 4 MiB chunks (or final tail).
+    // Bypasses posix-staging double-write, re-read, and double-hash completely!
+    let spath_check = staging_file_path(&engine, &q.volume, &rel);
+    let spath_empty_or_absent = match fs::metadata(&spath_check) {
+        Ok(m) => m.len() == 0,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    let stream_key = (q.volume.clone(), rel.clone());
+    let has_stream = cas_streams().lock().unwrap().contains_key(&stream_key);
+    let direct_cas_enabled = std::env::var("MESHFS_POSIX_DIRECT_CAS")
+        .ok()
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let can_start_stream = direct_cas_enabled
+        && !has_stream
+        && offset == 0
+        && written == CHUNK_SIZE
+        && spath_empty_or_absent;
+    let can_continue_stream = direct_cas_enabled
+        && has_stream
+        && written >= 1
+        && written <= CHUNK_SIZE
+        && cas_streams()
+            .lock()
+            .unwrap()
+            .get(&stream_key)
+            .is_some_and(|s| offset == s.next_offset && (s.next_offset % CHUNK_SIZE as u64) == 0);
+
+    if can_start_stream || can_continue_stream {
+        if can_start_stream {
+            let _ = fs::remove_file(&spath_check);
+            let _ = fs::remove_file(staging_meta_path(&engine, &q.volume, &rel));
+        }
+        let chunk_store = engine.chunk_store.clone();
+        let data = body.clone();
+        let res = tokio::task::spawn_blocking(move || -> io::Result<(String, Option<PathBuf>, Bytes)> {
+            let (id, dirty_dir) = chunk_store.write_chunk_deferred_dir_sync(&data)?;
+            Ok((id, dirty_dir, data))
+        })
+        .await;
+        match res {
+            Ok(Ok((id, dirty_dir, data))) => {
+                let mut map = cas_streams().lock().unwrap();
+                let entry = map.entry(stream_key).or_insert_with(|| PendingCasStream {
+                    next_offset: 0,
+                    chunks: Vec::new(),
+                    file_hasher: blake3::Hasher::new(),
+                    dirty_dirs: std::collections::HashSet::new(),
+                });
+                entry.file_hasher.update(&data);
+                if let Some(d) = dirty_dir {
+                    entry.dirty_dirs.insert(d);
+                }
+                entry.chunks.push(ChunkRef {
+                    id,
+                    size: data.len(),
+                    offset,
+                });
+                entry.next_offset = offset + data.len() as u64;
+                drop(guard);
+                return Json(json!({"ok": true, "written": written, "directCas": true})).into_response();
+            }
+            Ok(Err(e)) => return io_err_response(e),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        }
+    }
+
+    // If a non-sequential write hits an active direct-CAS stream, drop stream metadata and fall back to staging.
+    if has_stream {
+        cas_streams().lock().unwrap().remove(&stream_key);
+    }
+
+    let (spath, _guard) = match materialize_with_owned_lock(engine.clone(), q.volume.clone(), rel.clone(), guard).await {
+        Ok(pair) => pair,
+        Err(e) => return io_err_response(e),
+    };
     let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
         let mut f = OpenOptions::new().read(true).write(true).open(&spath)?;
         f.seek(SeekFrom::Start(offset))?;
@@ -1129,6 +1264,14 @@ pub async fn posix_fsync_handler(
     }
     let flock = file_lock(&body.volume, &rel);
     let _guard = flock.lock().await;
+    let stream_key = (body.volume.clone(), rel.clone());
+    let stream_opt = cas_streams().lock().unwrap().remove(&stream_key);
+    if let Some(stream) = stream_opt {
+        return match commit_cas_stream_locked(&engine, &body.volume, &rel, stream).await {
+            Ok(inode) => Json(json!({"ok": true, "size": inode.size, "digest": inode.digest, "directCas": true})).into_response(),
+            Err(e) => io_err_response(e),
+        };
+    }
     match commit_staging_to_cas_locked(&engine, &body.volume, &rel).await {
         Ok(inode) => Json(json!({"ok": true, "size": inode.size, "digest": inode.digest})).into_response(),
         Err(e) => io_err_response(e),
@@ -1163,6 +1306,7 @@ pub async fn posix_unlink_handler(
     }
     let flock = file_lock(&body.volume, &rel);
     let _guard = flock.lock().await;
+    cas_streams().lock().unwrap().remove(&(body.volume.clone(), rel.clone()));
     let spath = staging_file_path(&engine, &body.volume, &rel);
     let mpath = staging_meta_path(&engine, &body.volume, &rel);
     let had_staged = spath.exists();

@@ -119,8 +119,28 @@ async fn enforce_global_token_auth(
 }
 
 /// Builds the Axum Router with all compatible endpoints.
+/// Shaper OS Three-Layers profile:
+/// - Open dev mode (`MESHFS_ADMIN_TOKEN` unset) or `MESHFS_CORS_ALLOW_ANY=true`: permissive CORS.
+/// - Secured mode (`MESHFS_ADMIN_TOKEN` set): restrictive CORS by default.
 pub fn create_router(engine: MeshFSEngine) -> Router {
-    let cors = CorsLayer::new();
+    let token_configured = std::env::var("MESHFS_ADMIN_TOKEN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let force_cors_any = std::env::var("MESHFS_CORS_ALLOW_ANY")
+        .ok()
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let cors = if !token_configured || force_cors_any {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::ACCEPT,
+            ])
+    } else {
+        CorsLayer::new()
+    };
 
     Router::new()
         .route("/internal/append", post(raft_append))

@@ -2,6 +2,14 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.11.1] — 2026-12-24
+
+### Fixed & Changed (`Claude Opus 5.6` Closing Counter-Review)
+- **Gated experimental direct-to-CAS streaming (`MESHFS_POSIX_DIRECT_CAS=true`, default `false`) (`src/posix_server.rs`)**: Per `claude-opus-5-6` closing review, `PendingCasStream` is opt-in only until spill-to-staging, GC pinning, restart persistence, and stream-aware `stat`/`read`/`readdir`/`rename`/`truncate` are implemented. Also bounded continuation writes to `1 <= written <= CHUNK_SIZE` on `4 MiB` boundaries.
+- **Detached lock-owning materialization (`src/posix_server.rs`)**: `materialize_with_owned_lock()` keeps `file_lock` owned inside a detached Tokio task so client disconnect/timeout cannot release the lock while an older copy is running (closes Opus 5.6 P0-2 on the write path).
+- **Mode-driven CORS (Shaper OS Three-Layers profile) (`src/server.rs`)**: Open dev mode (`MESHFS_ADMIN_TOKEN` unset) or `MESHFS_CORS_ALLOW_ANY=true` enables permissive CORS with explicit `Authorization`, `Content-Type`, and `Accept` headers; secured mode (`MESHFS_ADMIN_TOKEN` set) keeps CORS restrictive by default.
+- **Backward compatibility preserved**: Zero breaking changes to the `4 MiB` BLAKE3 CAS layout, OpenRaft protocol, `offline.rs`, `MeshIAM`, `nbd.rs`, `sentinel.rs`, or existing `v2.5.9` production deployments.
+
 ## [2.10.1] — 2026-12-24
 
 ### Security (3-Family Security Council: `Claude Opus 5.6` + `Gemini Neon High` + `GPT-6.3 Astra` criteria)

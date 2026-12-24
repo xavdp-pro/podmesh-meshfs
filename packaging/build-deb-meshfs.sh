@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# PodMesh MeshFS v2.10.1 — Debian 13 (Trixie) Package Builder
+# PodMesh MeshFS v2.11.1 — Debian 13 (Trixie) Package Builder
 # Hardened under Claude Fable 5.1 & GPT-6 Astra Counter-Reviews:
 #  - Enforces 0755 on ./ and OS directories; 0700 on /etc/meshfs & /var/lib/meshfs
 #  - Debian 13 usrmerge compliance (/usr/lib/systemd/system/meshfs.service)
@@ -12,7 +12,7 @@ set -euo pipefail
 umask 0022
 
 PKG_NAME="podmesh-meshfs"
-PKG_VERSION="2.10.1"
+PKG_VERSION="2.11.1"
 PKG_ARCH="amd64"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$(mktemp -d /tmp/build-${PKG_NAME}.XXXXXX)"
@@ -53,7 +53,7 @@ fi
 # 2. Default configuration (/etc/meshfs/config.json)
 cat << 'EOF' > "${BUILD_DIR}/etc/meshfs/config.json"
 {
-  "version": "2.10.1",
+  "version": "2.11.1",
   "clusterName": "meshfs-cluster",
   "port": 7443,
   "dataDir": "/var/lib/meshfs",
@@ -99,7 +99,7 @@ chmod 0644 "${BUILD_DIR}/etc/logrotate.d/podmesh-meshfs" "${BUILD_DIR}/etc/syste
 # 4. Debian 13 usrmerge systemd unit (/usr/lib/systemd/system/meshfs.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 [Unit]
-Description=PodMesh MeshFS Pure Rust 4 MiB CAS Distributed Filesystem Daemon (v2.10.1)
+Description=PodMesh MeshFS Pure Rust 4 MiB CAS Distributed Filesystem Daemon (v2.11.1)
 After=network-online.target local-fs.target
 Wants=network-online.target
 
@@ -127,7 +127,7 @@ chmod 0644 "${BUILD_DIR}/usr/lib/systemd/system/meshfs.service"
 # 4b. Multi-instance systemd template (/usr/lib/systemd/system/meshfs@.service)
 cat << 'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs@.service"
 [Unit]
-Description=PodMesh MeshFS Pure Rust 4 MiB CAS Distributed Filesystem Instance (%i, v2.10.1)
+Description=PodMesh MeshFS Pure Rust 4 MiB CAS Distributed Filesystem Instance (%i, v2.11.1)
 After=network-online.target local-fs.target
 Wants=network-online.target
 ConditionPathExists=/etc/meshfs/instances/%i.env
@@ -170,7 +170,7 @@ Depends: libc6 (>= 2.36), systemd, fuse3
 Recommends: podmesh-pve-plugin (>= 2.5.3), python3
 Maintainer: Xavier DP <xavier@xavdp.pro>
 Homepage: https://meshfs.xavdp.pro
-Description: PodMesh MeshFS — Pure Rust 4 MiB CAS Distributed Filesystem (v2.10.1)
+Description: PodMesh MeshFS — Pure Rust 4 MiB CAS Distributed Filesystem (v2.11.1)
  Ultra-lightweight distributed and peer-to-peer filesystem operating seamlessly
  from 1 standalone node up to N-node clusters. Features 4 MiB BLAKE3 Content
  Addressable Storage (CAS), Merkle Copy-on-Write snapshots, Unix Domain Socket
@@ -199,7 +199,7 @@ if [ "${1:-}" = "configure" ]; then
             if [ "${UNIT_STATE}" != "masked" ] && [ "${UNIT_STATE}" != "masked-runtime" ] && [ -z "${ACTIVE_TEMPLATES}" ]; then
                 systemctl enable meshfs.service
                 systemctl restart meshfs.service
-                echo "[MeshFS] Service meshfs.service (v2.10.1) enabled and started on :7443 + /var/lib/meshfs/meshfs.sock."
+                echo "[MeshFS] Service meshfs.service (v2.11.1) enabled and started on :7443 + /var/lib/meshfs/meshfs.sock."
             fi
         else
             # Upgrade: never enable/start stopped or disabled units; try-restart only validated active MeshFS units.
@@ -229,7 +229,7 @@ if [ "${1:-}" = "configure" ]; then
                 echo "[MeshFS] Note: /etc/meshfs/managed-units.list not present; any legacy custom units must be restarted manually or listed there."
             fi
             for u in "${UNITS_TO_RESTART[@]}"; do
-                echo "[MeshFS] Upgrade (v2.10.1): restarting active unit ${u}..."
+                echo "[MeshFS] Upgrade (v2.11.1): restarting active unit ${u}..."
                 systemctl try-restart "${u}"
             done
         fi
