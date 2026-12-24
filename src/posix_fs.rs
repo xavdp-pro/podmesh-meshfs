@@ -83,6 +83,9 @@ pub struct PosixMountOptions {
 pub struct RemotePosixFs {
     client: Client,
     remote: String,
+    /// Optional multi-remote cluster endpoints with independent per-node TLS 1.3 clients.
+    remotes: Vec<(String, Client)>,
+    active_remote: std::sync::atomic::AtomicUsize,
     volume: String,
     token: Option<String>,
     cache_ram_bytes: usize,
@@ -204,12 +207,26 @@ impl RemotePosixFs {
         }
     }
 
-    fn url(&self, endpoint: &str) -> String {
+    fn url_for(base: &str, endpoint: &str) -> String {
         format!(
             "{}/api/v1/meshfs/posix/{}",
-            self.remote.trim_end_matches('/'),
+            base.trim_end_matches('/'),
             endpoint
         )
+    }
+
+    fn active_endpoint(&self) -> (&str, &Client) {
+        let idx = self
+            .active_remote
+            .load(std::sync::atomic::Ordering::Relaxed)
+            % self.remotes.len();
+        let (u, c) = &self.remotes[idx];
+        (u.as_str(), c)
+    }
+
+    fn url(&self, endpoint: &str) -> String {
+        let (base, _) = self.active_endpoint();
+        Self::url_for(base, endpoint)
     }
 
     fn auth(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
@@ -226,8 +243,14 @@ impl RemotePosixFs {
     {
         let deadline = Instant::now() + self.retry_timeout;
         let mut backoff = Duration::from_millis(100);
+        let total_remotes = self.remotes.len().max(1);
         loop {
-            let req = self.auth(build(&self.client));
+            let idx = self
+                .active_remote
+                .load(std::sync::atomic::Ordering::Relaxed)
+                % total_remotes;
+            let (_, ref active_client) = self.remotes[idx];
+            let req = self.auth(build(active_client));
             match req.send() {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -247,9 +270,17 @@ impl RemotePosixFs {
                         return Err(libc::EFBIG);
                     } else if status == 507 {
                         return Err(libc::ENOSPC);
+                    } else if status == 503 && total_remotes > 1 {
+                        self.active_remote
+                            .store((idx + 1) % total_remotes, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Err(_) => {}
+                Err(_) => {
+                    if total_remotes > 1 {
+                        self.active_remote
+                            .store((idx + 1) % total_remotes, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             if Instant::now() >= deadline {
                 return Err(libc::EIO);
@@ -351,8 +382,9 @@ impl RemotePosixFs {
         if self.read_cache.contains_key(&key) || self.in_flight_reads.contains_key(&key) {
             return;
         }
-        let client = self.client.clone();
-        let url = self.url("read");
+        let (base, active_client) = self.active_endpoint();
+        let client = active_client.clone();
+        let url = Self::url_for(base, "read");
         let volume = self.volume.clone();
         let path = rel_path.to_string();
         let token = self.token.clone();
@@ -1054,24 +1086,63 @@ impl Filesystem for RemotePosixFs {
     }
 }
 
+pub fn parse_remotes_and_pins(
+    raw_remote: &str,
+    raw_pin: Option<&str>,
+) -> Vec<(String, Option<String>)> {
+    let urls: Vec<String> = raw_remote
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let pins: Vec<String> = raw_pin
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    urls.into_iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let p = if pins.is_empty() {
+                None
+            } else if pins.len() == 1 {
+                Some(pins[0].clone())
+            } else {
+                pins.get(i).cloned()
+            };
+            (u, p)
+        })
+        .collect()
+}
+
 pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()> {
-    let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(8)
-        .pool_idle_timeout(Duration::from_secs(15))
-        .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(15));
-    if opts.remote.trim_start().starts_with("https://") {
-        let tls_cfg = crate::tls::build_pinned_client_config(
-            opts.tls_pin.as_deref(),
-            opts.tls_tofu,
-            &opts.remote,
-        )?;
-        builder = builder.use_preconfigured_tls(tls_cfg);
+    let specs = parse_remotes_and_pins(&opts.remote, opts.tls_pin.as_deref());
+    if specs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one --remote URL is required",
+        ));
     }
-    let client = builder.build().map_err(io::Error::other)?;
+    let mut remotes = Vec::with_capacity(specs.len());
+    for (url, pin) in specs {
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15));
+        if url.starts_with("https://") {
+            let tls_cfg =
+                crate::tls::build_pinned_client_config(pin.as_deref(), opts.tls_tofu, &url)?;
+            builder = builder.use_preconfigured_tls(tls_cfg);
+        }
+        let c = builder.build().map_err(io::Error::other)?;
+        remotes.push((url, c));
+    }
+    let (primary_remote, primary_client) = remotes[0].clone();
 
     let mut ino_to_path = BTreeMap::new();
     let mut path_to_ino = HashMap::new();
@@ -1079,8 +1150,10 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
     path_to_ino.insert(String::new(), 1);
 
     let fs = RemotePosixFs {
-        client,
-        remote: opts.remote,
+        client: primary_client,
+        remote: primary_remote,
+        remotes,
+        active_remote: std::sync::atomic::AtomicUsize::new(0),
         volume: opts.volume.clone(),
         token: opts.token,
         cache_ram_bytes: opts.cache_ram_bytes,

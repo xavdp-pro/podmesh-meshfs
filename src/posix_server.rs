@@ -797,10 +797,13 @@ pub async fn posix_readdir_handler(
         }
     }
 
-    // Access-Based Enumeration (ABE): filter children by IAM visibility.
+    // Access-Based Enumeration (ABE) + hide internal `.meshfs-dir` offline marker files.
     let list: Vec<PosixDirEntry> = entries
         .into_values()
         .filter(|e| {
+            if e.name == crate::offline::DIR_MARKER_FILENAME {
+                return false;
+            }
             let child_rel = if rel.is_empty() {
                 e.name.clone()
             } else {
@@ -1524,6 +1527,27 @@ pub async fn posix_rename_handler(
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
+}
+
+pub async fn posix_capabilities_handler(
+    State(engine): State<MeshFSEngine>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((code, msg)) = require_posix_auth(&engine, &headers) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
+    let mode = if engine.cluster.get().is_some() {
+        "cluster"
+    } else {
+        "solo"
+    };
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": mode,
+        "features": ["posix_v1", "tls13_pinned", "multi_remote_client", "offline_dir_marker"]
+    }))
+    .into_response()
 }
 
 pub async fn posix_statfs_handler(

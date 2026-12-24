@@ -293,6 +293,10 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
             "/api/v1/meshfs/posix/statfs",
             get(crate::posix_server::posix_statfs_handler),
         )
+        .route(
+            "/api/v1/meshfs/posix/capabilities",
+            get(crate::posix_server::posix_capabilities_handler),
+        )
         // MeshIAM (Users, Groups, Folder/File ACLs — ACL-free by default!)
         .route("/api/v1/meshfs/iam/state", get(iam_state_handler))
         .route("/api/v1/meshfs/iam/mutate", post(iam_mutate_handler))

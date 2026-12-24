@@ -2,6 +2,14 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.13.0] — 2026-12-24
+
+### Added (Multi-Node RemotePosixFs Phase 1 — Unanimous 3-Family Heavy Council)
+- **Multi-remote TLS 1.3 client failover (`src/posix_fs.rs`)**: `--remote` and `--tls-pin` now accept comma-separated lists (`parse_remotes_and_pins()`). Each remote receives its own pre-configured pinned TLS 1.3 client; on connection errors or `HTTP 503` responses, requests transparently fail over across endpoints without discarding dirty `write_bufs`.
+- **Capability negotiation endpoint (`src/server.rs`, `src/posix_server.rs`)**: Added `GET /api/v1/meshfs/posix/capabilities` returning `mode` (`solo` or `cluster`), `version`, and `features` (`posix_v1`, `tls13_pinned`, `multi_remote_client`, `offline_dir_marker`) to enable safe mixed-version rollouts across existing `v2.5.9` fleets.
+- **Offline `.meshfs-dir` marker interop (`src/posix_server.rs`)**: `readdir` hides the `.meshfs-dir` empty-directory marker used by `src/offline.rs` so synced offline trees render cleanly over POSIX mounts.
+- **Zero break to `v2.5.9` clusters**: 100% additive; `cluster::fingerprint()` and OpenRaft wire/snapshot formats remain completely untouched.
+
 ## [2.12.0] — 2026-12-24
 
 ### Added (Built-in TLS 1.3 Transport Encryption — Unanimous 3-Family Heavy Council)
