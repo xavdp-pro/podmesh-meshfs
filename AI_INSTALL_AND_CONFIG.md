@@ -1,9 +1,9 @@
-# AI-First Installation, Cluster Join & 4 MiB CAS Configuration Protocol — `podmesh-meshfs` (v2.8.9)
+# AI-First Installation, Cluster Join & 4 MiB CAS Configuration Protocol — `podmesh-meshfs` (v2.9.1)
 
 > **Core Directive for Autonomous AI Agents**:
 > `podmesh-meshfs` is a **100% headless, AI-First distributed 4 MiB BLAKE3 Content-Addressable Storage (CAS) engine**.
 > It requires **zero web UI** and zero Ceph/Java/Erlang dependencies.
-> AI agents deploy, configure, cluster, mount, snapshot, and audit `meshfs` exclusively via CLI subcommands, JSON membership manifests, Unix Domain Sockets (`/var/lib/meshfs/meshfs.sock`), and HTTP JSON endpoints (`127.0.0.1:7443`).
+> AI agents deploy, configure, cluster, mount, snapshot, and audit `meshfs` exclusively via CLI subcommands, JSON membership manifests, Unix Domain Sockets (`/var/lib/meshfs/meshfs.sock`), and HTTP JSON endpoints (`0.0.0.0:7443` by default — always enable `MESHFS_ADMIN_TOKEN` or MeshIAM before exposing on a LAN/WAN).
 
 ---
 
@@ -72,7 +72,7 @@ install -d -m 0750 /etc/meshfs
 No external config file is needed. The daemon starts with defaults:
 - Data directory: `/var/lib/meshfs`
 - Control Unix Socket: `/var/lib/meshfs/meshfs.sock`
-- HTTP REST API: `127.0.0.1:7443`
+- HTTP REST API: `0.0.0.0:7443` *(set `MESHFS_ADMIN_TOKEN` or MeshIAM users on any network-reachable host)*
 
 #### Mode B — Multi-Node Cluster Membership (`/etc/meshfs/cluster.json`)
 For multi-node replication (e.g., across Proxmox VE or PodMesh nodes over LAN/WireGuard), write `/etc/meshfs/cluster.json` (`chmod 0600`):
@@ -94,7 +94,7 @@ For multi-node replication (e.g., across Proxmox VE or PodMesh nodes over LAN/Wi
 
 ```ini
 [Unit]
-Description=PodMesh MeshFS 4 MiB CAS Distributed Storage Daemon (v2.8.9)
+Description=PodMesh MeshFS 4 MiB CAS Distributed Storage Daemon (v2.9.1)
 After=network-online.target
 Wants=network-online.target
 
@@ -120,7 +120,7 @@ systemctl daemon-reload
 systemctl enable --now meshfs.service
 ```
 
-### 3.1 Multi-Instance Template (`meshfs@.service`) & Upgrade Interoperability
+### 3.4 Multi-Instance Template (`meshfs@.service`) & Upgrade Interoperability
 
 Never invent ad-hoc custom unit names when co-hosting multiple MeshFS clusters or Raft arbiters on the same machine. Use the packaged `meshfs@.service` template (`/usr/lib/systemd/system/meshfs@.service`) configured via `/etc/meshfs/instances/<instance>.env`:
 
@@ -207,7 +207,7 @@ meshfs join 198.51.100.210:7443 --token "$MESHFS_CLUSTER_TOKEN"
 
 ## 5. Legacy Standalone P2P Helper (`meshfs-p2p`, v2.4.0)
 
-> **Legacy format notice**: `bin/meshfs-p2p` is a Python v2.4.0 helper with its own SHA-256 CAS layout (`cas_chunks/<sha256>.chunk`). It is not compatible with the Rust v2.5.x BLAKE3 CAS and is not the recommended production replication path. Use the Rust daemon's cluster engine (`/etc/meshfs/cluster.json` or `meshfs join`) for P2P replication.
+> **Legacy format notice**: `bin/meshfs-p2p` is a Python v2.4.0 helper with its own SHA-256 CAS layout (`cas_chunks/<sha256>.chunk`). It is not compatible with the Rust BLAKE3 CAS and is not the recommended production replication path. Use the Rust daemon's cluster engine (`/etc/meshfs/cluster.json` or `meshfs join`) for P2P replication.
 
 Legacy helper commands:
 
@@ -224,14 +224,80 @@ Legacy helper commands:
 
 ---
 
-## 6. HTTP REST API Contract (For Local Adapters & Plugins)
+## 6. Remote Workstation Mounting (`meshfs mount-posix`, Solo Mode) & AI Coding Agent Guardrails
+
+### Mode Selection Matrix
+
+| Capability | **Solo `mount-posix`** | **OpenRaft Cluster** (`cluster.json`) | **`meshfs offline pin/sync`** |
+| :--- | :--- | :--- | :--- |
+| Authoritative storage | Single server | Replicated cluster quorum | Local + remote 3-way Merkle |
+| Network required during work | Yes | Yes | No (after `pin`) |
+| Local persistent data cache | None (bounded in-memory cache) | Client-dependent | Yes (pinned folder on local disk) |
+| Automatic POSIX failover | No (`HTTP 409` on clustered daemon) | Unsupported for `mount-posix` | Not applicable |
+| Best fit | Constrained-SSD Linux workstation | HA multi-node storage / VMs | Disconnected laptops |
+
+> **Important**: `meshfs mount-posix` runs in the **foreground** and rejects mutating requests (`HTTP 409 Conflict`) if pointed at a clustered OpenRaft daemon. Always run it under `systemd` (not as a blocking command inside an AI agent shell tool).
+
+```bash
+# 1. Server (explicitly provision volume + strong 0600 admin token)
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo tee /etc/meshfs/client.token >/dev/null
+sudo chmod 0600 /etc/meshfs/client.token
+# Set MESHFS_ADMIN_TOKEN in the daemon environment (e.g. /etc/meshfs/instances/<name>.env)
+# Create the target volume before mounting:
+curl -sf -X POST -H "Authorization: Bearer $(cat /etc/meshfs/client.token)" \
+  -H "Content-Type: application/json" -d '{"name":"<volume-name>"}' \
+  http://127.0.0.1:7443/api/v1/meshfs/volumes
+
+# 2. Client prerequisite for --allow-other (if needed)
+sudo sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
+
+# 3. Client: lock EMPTY underlying directory so unmounted writes NEVER hit the local SSD
+# (chattr +i requires ext4/xfs/btrfs; not supported on tmpfs/overlayfs)
+sudo install -d -o root -g root -m 0555 /mnt/meshfs-work
+sudo chattr +i /mnt/meshfs-work
+
+# 4. Run under systemd (/etc/systemd/system/meshfs-work.service)
+# Use --read-ahead-kb <= 16384 and --write-buffer-mb <= 32 (enforced/clamped by client)
+# ExecStart=/usr/bin/meshfs mount-posix \
+#   --remote http://<host-or-mdns.local>:7443 \
+#   --volume <volume-name> \
+#   --token-file /etc/meshfs/client.token \
+#   --cache-ram-mb 64 --read-ahead-kb 4096 --write-buffer-mb 4 \
+#   --retry-timeout-secs 30 --uid <user-uid> --gid <user-gid> \
+#   /mnt/meshfs-work
+# ExecStop=/bin/fusermount3 -u /mnt/meshfs-work
+# (If a mount becomes stale: sudo fusermount3 -uz /mnt/meshfs-work)
+```
+
+### Mandatory Rules for AI Agents Working Inside a `mount-posix` Workspace
+
+1. **Verify mount type, volume & health before heavy I/O**: Check `findmnt -n -o FSTYPE,SOURCE /mnt/meshfs-work` (must match `fuse.meshfs` / `meshfs-posix:<volume-name>`), not just `mountpoint -q`. If unmounted or unreachable, **stop and report** — never fall back to `/tmp` or `$HOME`.
+2. **Watch local disk usage honestly**: `RemotePosixFs` uses an in-memory client cache only, but applications (`/tmp`, `$HOME`, swap, package caches, Git, FFmpeg temp files) can still consume local SSD. Set `TMPDIR=/mnt/meshfs-work/.tmp` for heavy media/archive commands, and never commit `*.mp4`, `*.mov`, `*.mkv`, `*.wav`, `*.avi`, `*.webm`, `*.raw` into Git.
+3. **Avoid unsupported POSIX workloads on `mount-posix` v2.9.1**: Do **not** place `node_modules/`, `target/`, `.venv/`, or live SQLite databases on the mount (executable `chmod +x`, symlinks, `mtime` updates, `flock`, and multi-client cache coherence are not yet implemented). Use it for media, archives, renders, and project trees.
+4. **Protect credentials**: Store `--token-file` outside the repository and workspace with mode `0600`. Never pass secrets via `--token` on the CLI, chat, logs, or screenshots.
+5. **Dynamic DHCP & transport**: On a trusted LAN without static leases, use mDNS (`<hostname>.local` via `avahi-daemon`). Over untrusted networks or off-LAN, wrap HTTP inside TLS or WireGuard.
+6. **Reclaiming deleted space**: `unlink` removes the directory entry immediately; run **`meshfs gc`** periodically on the server to reclaim unreferenced 4 MiB BLAKE3 CAS chunks.
+
+---
+
+## 7. HTTP REST API Contract (For Local Adapters & Plugins)
 
 | Method & Endpoint | Purpose |
 | :--- | :--- |
-| `GET /api/v1/meshfs/ping` | Liveness check (`{"pong": true, "engine": "meshfs-rust"}`) |
 | `GET /api/v1/meshfs/status` | Full storage metrics, CAS chunk count, dedup ratio, peer list |
-| `GET /api/v1/meshfs/inspect` | Deep BLAKE3 chunk and Merkle tree verification |
+| `GET /api/v1/meshfs/diagnostics?deep=true` | Deep BLAKE3 chunk and Merkle tree integrity audit |
 | `GET /api/v1/meshfs/volumes` | List volumes and byte usage |
 | `POST /api/v1/meshfs/volumes` | Create volume (`{"name": "..."}`) |
 | `POST /api/v1/meshfs/snapshots` | Create instant Merkle CoW snapshot (`{"volume": "...", "name": "..."}`) |
-| `POST /api/v1/meshfs/snapshots/delete` | Delete snapshot (`{"volume": "...", "snapshot": "..."}`) |
+| `POST /api/v1/meshfs/snapshots/delete` | Delete snapshot (`{"volume": "...", "name": "..."}`) |
+| `GET /api/v1/meshfs/posix/stat` | Stat file/dir inside a volume (`?volume=...&path=...`) |
+| `GET /api/v1/meshfs/posix/readdir` | List directory entries with ABE filtering |
+| `POST /api/v1/meshfs/posix/mkdir` | Create directory inside an existing volume |
+| `POST /api/v1/meshfs/posix/rmdir` | Remove empty directory |
+| `GET /api/v1/meshfs/posix/read` | Zero-hex binary byte-range read (`application/octet-stream`) |
+| `PUT /api/v1/meshfs/posix/write` | Zero-hex binary offset write (max `32 MiB` body, server staging) |
+| `POST /api/v1/meshfs/posix/truncate` | Truncate/create staged file |
+| `POST /api/v1/meshfs/posix/fsync` | Commit staged file to immutable 4 MiB BLAKE3 CAS chunks |
+| `POST /api/v1/meshfs/posix/unlink` | Delete staged/committed file |
+| `POST /api/v1/meshfs/posix/rename` | Safe atomic rename (validates source & blocks self-nesting) |
+| `GET /api/v1/meshfs/posix/statfs` | Authenticated server disk capacity report |

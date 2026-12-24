@@ -2,6 +2,24 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.9.1] — 2026-12-24
+
+### Fixed (Heavy Council Closing Counter-Review — `GPT-6.3 Astra` + `Gemini Neon High`)
+- **Hard Solo-mode cluster guard (`src/posix_server.rs`, `src/cli.rs`, `src/server.rs`)**: All mutating `/api/v1/meshfs/posix/*` handlers now reject requests with `HTTP 409 Conflict` when OpenRaft cluster mode (`engine.cluster.get().is_some()`) is active; removed stale `Solo & Cluster-safe` claims.
+- **Volume-serialized atomic `rename` & descendant ACL enforcement (`src/posix_server.rs`)**: Serialized `posix_rename_handler` under a per-volume async mutex, enforced `Delete` ACL checks across all descendants under `from/`, validated POSIX type compatibility (`EISDIR`/`ENOTDIR`/`ENOTEMPTY`), and added parent directory `fsync` in `persist_dirs()`.
+- **Pre-mutation volume checks (`src/posix_server.rs`)**: `posix_write_handler` and `posix_truncate_handler` verify volume existence before calling `ensure_parent_dirs()`.
+- **Per-FD open-handle tracking & `O_EXCL` (`src/posix_fs.rs`)**: Replaced `fh = ino` with unique per-open `fh` handles storing write mode so concurrent reader closes (`ffprobe`, thumbnailers) never trigger mid-write CAS commits and `create(O_CREAT|O_RDONLY)` never leaks `open_writers`; enforced `O_EXCL` on `create()`; detached overwritten destination inodes during `rename()`; fixed `sticky_errs` clearing after successful retry; clamped `read_ahead_bytes <= 16 MiB` and `write_buffer_bytes <= 32 MiB`.
+- **Public repository hygiene & docs alignment**: Scrubbed personal volume/hardware identifiers from `src/posix_server.rs` tests and `LINEAGE.md`; corrected `AI_INSTALL_AND_CONFIG.md` bind address (`0.0.0.0:7443`), REST endpoints (`/status`, `/diagnostics?deep=true`, `/snapshots/delete` `name` field), AI coding agent guardrails, Solo/Offline/Cluster decision matrix, `README.md` CLI/diagram drift, `USE_CASES.md`, `packaging/windows/install-meshfs-node.ps1`, and `Cargo.lock`.
+
+## [2.9.0] — 2026-12-23
+
+### Added (Native Hierarchical `RemotePosixFs` — Solo Mode)
+- **Server backend (`src/posix_server.rs`)**: Added zero-hex binary streaming endpoints under `/api/v1/meshfs/posix/*` (`stat`, `readdir`, `mkdir`, `rmdir`, `read`, `write`, `truncate`, `fsync`, `unlink`, `rename`, `statfs`) backed by server-side staging and 4 MiB BLAKE3 CAS commit on `fsync`.
+- **Linux FUSE client (`src/posix_fs.rs`, `meshfs mount-posix`)**: Native hierarchical POSIX mount with full directory trees, empty directories, bounded RAM-only read cache (`Arc<Vec<u8>>`, zero client SSD spill), coalescing RAM write buffer, `FUSE_BIG_WRITES`, `tcp_nodelay`, and automatic retry/reconnect.
+- **Council P0 hardening (`GPT-6.3 Astra` + `Gemini Neon High`)**: Per-file async mutex locking, unique temp suffixes, `spawn_blocking` materialization, full-loop staging `read()`, `NotFound` TOCTOU fallback to CAS, `ENOSPC -> HTTP 507`, `32 MiB` body cap on `/posix/write`, rejection of nonexistent volume auto-creation, ABE filtering in `readdir`, safe `rename` validation (self-nesting, missing source, staged descendants), client write-buffer retention until server `2xx`, sticky errors, writer refcounting with last-writer commit in `flush()`, and `connect_timeout(3s)`/`timeout(15s)`/`fsync(300s)`.
+- **Packaging fix (`packaging/build-deb-meshfs.sh`)**: Fixed `MESHFS_DISABLE_DOCKER_PLUGIN=1` → `true` in `meshfs@.service` for Clap boolean parsing.
+- **Scope note**: `RemotePosixFs` is explicitly **Solo-mode** (OpenRaft cluster replication is deferred to a future milestone).
+
 ## [2.8.9] — 2026-12-17
 
 ### Changed (Declared Version Correction)

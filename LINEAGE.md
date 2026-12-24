@@ -1,9 +1,9 @@
 # Lineage — podmesh-meshfs
 
-## Sovereign CAS, MeshIAM & Universal Multi-Storage Engine — v2.8.9 (2026-12-17)
+## Sovereign CAS, MeshIAM, RemotePosixFs & Universal Multi-Storage Engine — v2.9.1 (2026-12-24)
 
-- **Current Version**: `2.8.9`
-- **Release Date**: `2026-12-17`
+- **Current Version**: `2.9.1`
+- **Release Date**: `2026-12-24`
 - **Extraction Origin (v2.4.1)**: Extracted from [`xavdp-pro/podmesh`](https://github.com/xavdp-pro/podmesh) (`crates/meshfs/` and `packaging/meshfs/`) together with the qualified standalone P2P engine (`bin/meshfs-p2p`) following the **SHAPER PHOENIX** modular separation architecture.
 - **Companion Lab Repository**: [`xavdp-pro/podmesh-meshfs-lab`](https://github.com/xavdp-pro/podmesh-meshfs-lab) (private)
 - **Related Ecosystem Components**:
@@ -44,3 +44,9 @@
 12. **v2.8.9 — Declared Version Correction**:
     - Corrected the declared package version from `2.5.9` to `2.8.9` across `Cargo.toml`, `Cargo.lock`, documentation, examples, and packaging.
     - No engine behavior or CAS format change; the 2.5.9 binary and Debian artifact remain historical until a 2.8.9 build is produced.
+13. **v2.9.0 — Native Hierarchical `RemotePosixFs` (Solo Mode, Council P0 Hardened)**:
+    - Added `/api/v1/meshfs/posix/*` (`src/posix_server.rs`) and `meshfs mount-posix` (`src/posix_fs.rs`) for thin-workstation Linux editing over Gigabit LAN (media rendering, AI coding agents, full directory trees).
+    - Hardened under `GPT-6.3 Astra` and `Gemini Neon High` Council review with per-file locks, `flush()` commit semantics, write-buffer retention, `ENOSPC -> HTTP 507`, `32 MiB` write cap, ABE `readdir` filtering, and zero-copy `Arc` read cache.
+    - Real mini-PC ↔ laptop Gigabit LAN benchmark (`256 MiB`): `31.58 MB/s` durable write (2.3× faster than `NFSv4 sync`, +26% vs `SSHFS`) and `51.85 MB/s` cold read (2.0× faster than `SSHFS`).
+14. **v2.9.1 — Heavy Council Closing Hardening & Public Hygiene**:
+    - Enforced server-side Solo-mode `HTTP 409` guard when OpenRaft cluster mode is active, volume-serialized atomic `rename` with descendant ACL checks and `EISDIR`/`ENOTDIR`/`ENOTEMPTY` validation, `persist_dirs()` parent directory `fsync`, per-FD `open_handles` tracking with `O_EXCL`, overwritten destination inode detachment, client buffer/read-ahead clamping, and full `AI_INSTALL_AND_CONFIG.md` + `Cargo.lock` alignment.

@@ -196,7 +196,7 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
             post(commit_delta_handler),
         )
         .route("/api/v1/meshfs/files/delete", post(delete_file_handler))
-        // Hierarchical zero-hex binary POSIX API (Solo & Cluster-safe, RemotePosixFs)
+        // Hierarchical zero-hex binary POSIX API (Solo mode only, RemotePosixFs)
         .route(
             "/api/v1/meshfs/posix/stat",
             get(crate::posix_server::posix_stat_handler),

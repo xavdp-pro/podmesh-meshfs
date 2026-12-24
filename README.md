@@ -1,4 +1,4 @@
-# podmesh-meshfs (v2.9.0)
+# podmesh-meshfs (v2.9.1)
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
 > **Universal Multi-Platform (Linux + Windows + macOS + Proxmox VE + Kubernetes CSI + iSCSI + TrueNAS + Synology + Podman) 4 MiB Content-Addressable & Distributed Storage Engine.**  
@@ -33,7 +33,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ## Overview
 
-`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Built on the original v2.5.3 demonstrator and now at **v2.9.0 universal multi-storage architecture** (adding native Solo-mode hierarchical `RemotePosixFs` via `meshfs mount-posix`), it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
+`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Built on the original v2.5.3 demonstrator and now at **v2.9.1 universal multi-storage architecture** (adding native Solo-mode hierarchical `RemotePosixFs` via `meshfs mount-posix`), it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
 
 ### Key Capabilities
 
@@ -43,7 +43,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 - **Cryptographic Merkle Tree Snapshots**: Instantaneous Copy-on-Write (CoW) snapshots sealed by a cryptographic Merkle root guaranteeing bit-exact integrity.
 - **Dual Execution Modes**:
   1. **Native Rust Daemon (`meshfs`)**: High-performance Rust binary (< 8 MB RAM) providing a FUSE POSIX filesystem (`fuser`), OpenRaft consensus (`openraft` + `rusqlite`), kernel `FICLONE` zero-copy reflinks, Unix Domain Socket IPC, and an HTTP REST API on port `7443`.
-  2. **Legacy Standalone P2P Script (`bin/meshfs-p2p`, v2.4.0)**: Zero-central-server P2P chunk replication helper with its own legacy SHA-256 CAS format (not format-compatible with the Rust v2.5.x BLAKE3 CAS). Canonical P2P replication is served by the Rust daemon's cluster engine.
+  2. **Legacy Standalone P2P Script (`bin/meshfs-p2p`, v2.4.0)**: Zero-central-server P2P chunk replication helper with its own legacy SHA-256 CAS format (not format-compatible with the Rust BLAKE3 CAS). Canonical P2P replication is served by the Rust daemon's cluster engine.
 - **Native Ecosystem Integrations**: Pairs seamlessly with [`podmesh-meshsql`](https://github.com/xavdp-pro/podmesh-meshsql) (`v2.6.0` 1-to-N P2P Distributed SQL Engine backed by 64 KiB BLAKE3 CAS differential snapshots) and [`podmesh-meshsql-node`](https://github.com/xavdp-pro/podmesh-meshsql-node) (`v2.6.0` zero-dependency `@podmesh/meshsql` Node.js ESM SDK), [`podmesh-meshfs-s3`](https://github.com/xavdp-pro/podmesh-meshfs-s3) (`v2.5.6` Thin-Provisioned & Shared Account Quotas), [`podmesh-pve-plugin`](https://github.com/xavdp-pro/podmesh-pve-plugin) (Proxmox VE 8/9), [`podmesh-csi`](https://github.com/xavdp-pro/podmesh-csi) (Kubernetes/Nomad CSI v1.9), [`podmesh-iscsi`](https://github.com/xavdp-pro/podmesh-iscsi) (VMware ESXi / Hyper-V iSCSI target), [`podmesh-windows-mount`](https://github.com/xavdp-pro/podmesh-windows-mount), [`podmesh-macos-mount`](https://github.com/xavdp-pro/podmesh-macos-mount), and [`podmesh-pmbs`](https://github.com/xavdp-pro/podmesh-pmbs).
 
 ---
@@ -52,15 +52,15 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ```text
 +-----------------------------------------------------------------------+
-|                       podmesh-meshfs (v2.8.9)                         |
+|                       podmesh-meshfs (v2.9.1)                         |
 +-----------------------------------+-----------------------------------+
 |     Pure Rust Daemon (meshfs)     |    Standalone P2P (meshfs-p2p)    |
 |                                   |                                   |
-|  - FUSE POSIX Mount (src/fuse.rs) |  - WireGuard Dual-Hub (No SPOF)   |
-|  - REST API :7443 (src/server.rs) |  - Fixed 4 MiB / BLAKE3 & CAS    |
-|  - OpenRaft Log (src/cluster.rs)  |  - Atomic Chunk Reception Engine  |
-|  - Merkle CoW (src/merkle.rs)     |  - Multi-Platform Storage Fabrics |
-|  - FICLONE Reflink (src/engine.rs)|  - Podman Volume Export           |
+|  - RemotePosixFs (posix_fs.rs)    |  - Legacy v2.4.0 Helper           |
+|  - REST API :7443 (server.rs)     |  - Fixed 4 MiB / SHA-256 (Legacy) |
+|  - OpenRaft Log (cluster.rs)      |  - Peer Manifest Pull             |
+|  - Merkle CoW (merkle.rs)         |  - Multi-Platform Storage Fabrics |
+|  - FICLONE Reflink (engine.rs)    |  - Podman Volume Export           |
 +-----------------------------------+-----------------------------------+
                                     |
                                     v
@@ -74,7 +74,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 | Path | Description |
 | :--- | :--- |
-| `Cargo.toml` | Rust package manifest (`meshfs` v2.9.0) |
+| `Cargo.toml` | Rust package manifest (`meshfs` v2.9.1) |
 | `src/main.rs` | Binary entrypoint and runtime dispatcher |
 | `src/cli.rs` | Command-line interface parser (`clap`) |
 | `src/engine.rs` | Core storage engine, atomic writes, and `FICLONE` reflink execution |
@@ -82,15 +82,15 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/merkle.rs` | Cryptographic Merkle tree construction and snapshot verification |
 | `src/fuse.rs` | Experimental flat-file FUSE POSIX filesystem (`fuser` ABI 7.31, Raft-backed) |
 | `src/posix_server.rs` | Hierarchical zero-hex binary POSIX REST API (`/api/v1/meshfs/posix/*`, Solo mode, per-file locking, CAS 4 MiB BLAKE3 commit) |
-| `src/posix_fs.rs` | Native Linux hierarchical FUSE client (`RemotePosixFs`, `meshfs mount-posix`, bounded RAM-only cache, zero client SSD spill) |
+| `src/posix_fs.rs` | Native Linux hierarchical FUSE client (`RemotePosixFs`, `meshfs mount-posix`, bounded in-memory client cache) |
 | `src/cluster.rs` | OpenRaft distributed consensus and peer replication |
 | `src/server.rs` | Axum HTTP REST API server (`:7443`) |
 | `src/control.rs` | Unix Domain Socket (`meshfs.sock`) control plane |
 | `src/live.rs` | Live migration and streaming volume synchronization |
 | `src/storage.rs` | Local disk layout and SQLite metadata persistence |
 | `src/volume.rs` | Logical volume lifecycle and quota management |
-| `bin/meshfs-p2p` | Legacy v2.4.0 Peer-to-Peer script (SHA-256 CAS format, separate from Rust v2.5.x BLAKE3 CAS) |
-| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.9.0_amd64.deb`) |
+| `bin/meshfs-p2p` | Legacy v2.4.0 Peer-to-Peer script (SHA-256 CAS format, separate from Rust BLAKE3 CAS) |
+| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.9.1_amd64.deb`) |
 
 ---
 
@@ -108,10 +108,10 @@ The compiled binary is generated at `target/release/meshfs`.
 
 ```bash
 ./packaging/build-deb-meshfs.sh
-sudo dpkg -i dist/podmesh-meshfs_2.9.0_amd64.deb
+sudo dpkg -i dist/podmesh-meshfs_2.9.1_amd64.deb
 ```
 
-> **Artifact note:** `dist/` ships the freshly built `podmesh-meshfs_2.9.0_amd64.deb` matching `Cargo.toml` and `meshfs --version`.
+> **Artifact note:** `dist/` ships the freshly built `podmesh-meshfs_2.9.1_amd64.deb` matching `Cargo.toml`, `Cargo.lock`, and `meshfs --version`.
 
 This installs `/usr/bin/meshfs`, `/etc/meshfs/config.json`, the default `meshfs.service` unit (port `7443`), and the multi-instance systemd template `meshfs@.service`.
 
@@ -144,8 +144,11 @@ sudo systemctl enable --now meshfs@arbiter.service
 # Start the MeshFS daemon
 meshfs daemon --port 7443 --data-dir /var/lib/meshfs --socket /var/lib/meshfs/meshfs.sock
 
-# Mount a MeshFS volume via FUSE
-meshfs mount --data-dir /var/lib/meshfs --mountpoint /mnt/pve/meshfs
+# Mount a remote hierarchical volume via RemotePosixFs (Solo mode only)
+meshfs mount-posix --remote http://<host-or-mdns.local>:7443 --volume <volume> --token-file /etc/meshfs/client.token /mnt/meshfs-work
+
+# Mount an experimental flat-file OpenRaft volume (LiveFs)
+meshfs mount --peer http://127.0.0.1:7443 --volume <volume> /mnt/pve/meshfs
 
 # Inspect cluster & storage status
 meshfs status --socket /var/lib/meshfs/meshfs.sock
@@ -153,7 +156,7 @@ meshfs status --socket /var/lib/meshfs/meshfs.sock
 
 ### Legacy Standalone Peer-to-Peer Script (`bin/meshfs-p2p`, v2.4.0)
 
-> **Legacy format notice**: this Python helper predates the Rust BLAKE3 CAS. It uses a separate SHA-256 layout (`cas_chunks/<sha256>.chunk`) and cannot share chunks or manifests with the Rust v2.5.x daemon. For production P2P replication, use the Rust `meshfs` cluster engine.
+> **Legacy format notice**: this Python helper predates the Rust BLAKE3 CAS. It uses a separate SHA-256 layout (`cas_chunks/<sha256>.chunk`) and cannot share chunks or manifests with the Rust daemon. For production P2P replication, use the Rust `meshfs` cluster engine.
 
 ```bash
 # Install on each peer node
@@ -182,6 +185,7 @@ The MeshFS daemon exposes a JSON REST API consumed by `podmesh`, [`podmesh-pve-p
 | `POST` | `/api/v1/meshfs/snapshots/delete` | Deletes a snapshot and garbage-collects unreferenced chunks. |
 | `GET` | `/api/v1/meshfs/cas/chunk/:hash` | Retrieves and verifies a 4 MiB CAS chunk by its BLAKE3 digest. |
 | `POST` | `/api/v1/meshfs/cas/chunk/:hash` | Uploads a 4 MiB CAS chunk with mandatory BLAKE3 verification. |
+| `GET/POST/PUT` | `/api/v1/meshfs/posix/*` | Hierarchical zero-hex binary POSIX API (Solo mode) powering `meshfs mount-posix` (`stat`, `readdir`, `mkdir`, `rmdir`, `read`, `write`, `truncate`, `fsync`, `unlink`, `rename`, `statfs`). |
 
 ---
 

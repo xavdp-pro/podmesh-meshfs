@@ -106,6 +106,9 @@ pub struct RemotePosixFs {
     sticky_errs: HashMap<u64, i32>,
     /// Open writable file-handle reference count per inode
     open_writers: HashMap<u64, usize>,
+    /// Per-open-handle write mode keyed by unique `fh` (prevents reader closes from committing mid-write)
+    open_handles: HashMap<u64, bool>,
+    next_fh: u64,
 }
 
 impl RemotePosixFs {
@@ -227,6 +230,8 @@ impl RemotePosixFs {
                         return Err(libc::ENOTEMPTY);
                     } else if status == 400 {
                         return Err(libc::EINVAL);
+                    } else if status == 413 {
+                        return Err(libc::EFBIG);
                     } else if status == 507 {
                         return Err(libc::ENOSPC);
                     }
@@ -300,11 +305,8 @@ impl RemotePosixFs {
 
     fn fsync_file(&mut self, ino: u64) -> Result<(), i32> {
         self.flush_write_buf(ino)?;
-        if let Some(prev_err) = self.sticky_errs.remove(&ino) {
-            return Err(prev_err);
-        }
         if !self.dirty_inos.contains(&ino) {
-            return Ok(());
+            return self.sticky_errs.remove(&ino).map_or(Ok(()), Err);
         }
         let Some(rel) = self.ino_to_path.get(&ino).cloned() else {
             return Ok(());
@@ -320,6 +322,7 @@ impl RemotePosixFs {
             self.sticky_errs.insert(ino, e);
             return Err(e);
         }
+        self.sticky_errs.remove(&ino);
         self.dirty_inos.remove(&ino);
         self.invalidate_cache_for(&rel);
         Ok(())
@@ -505,10 +508,14 @@ impl Filesystem for RemotePosixFs {
     fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         if self.ino_to_path.contains_key(&ino) {
             let acc = flags & libc::O_ACCMODE;
-            if acc == libc::O_WRONLY || acc == libc::O_RDWR {
+            let is_writer = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+            if is_writer {
                 *self.open_writers.entry(ino).or_insert(0) += 1;
             }
-            reply.opened(ino, 0);
+            let fh = self.next_fh;
+            self.next_fh += 1;
+            self.open_handles.insert(fh, is_writer);
+            reply.opened(fh, 0);
         } else {
             reply.error(libc::ENOENT);
         }
@@ -521,7 +528,7 @@ impl Filesystem for RemotePosixFs {
         name: &OsStr,
         _: u32,
         _: u32,
-        _: i32,
+        flags: i32,
         reply: ReplyCreate,
     ) {
         let Some(parent_path) = self.ino_to_path.get(&parent).cloned() else {
@@ -533,14 +540,29 @@ impl Filesystem for RemotePosixFs {
             return;
         };
         let rel = Self::join_path(&parent_path, name_str);
+        if (flags & libc::O_EXCL) != 0 {
+            if let Ok(st) = self.remote_stat(&rel) {
+                if st.exists {
+                    reply.error(libc::EEXIST);
+                    return;
+                }
+            }
+        }
         let body = json!({ "volume": self.volume, "path": rel, "size": 0 });
         match self.send_with_retry(|c| c.post(self.url("truncate")).json(&body)) {
             Ok(_) => {
                 let ino = self.alloc_ino(&rel);
-                *self.open_writers.entry(ino).or_insert(0) += 1;
+                let acc = flags & libc::O_ACCMODE;
+                let is_writer = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+                if is_writer {
+                    *self.open_writers.entry(ino).or_insert(0) += 1;
+                }
+                let fh = self.next_fh;
+                self.next_fh += 1;
+                self.open_handles.insert(fh, is_writer);
                 self.dirty_inos.insert(ino);
                 self.invalidate_cache_for(&rel);
-                reply.created(&ENTRY_TTL, &self.make_attr(ino, false, 0, 0), 0, ino, 0);
+                reply.created(&ENTRY_TTL, &self.make_attr(ino, false, 0, 0), 0, fh, 0);
             }
             Err(e) => reply.error(e),
         }
@@ -726,8 +748,14 @@ impl Filesystem for RemotePosixFs {
         }
     }
 
-    fn flush(&mut self, _: &Request<'_>, ino: u64, _: u64, _: u64, reply: ReplyEmpty) {
-        // Commit on last-writer flush() so close(2) reliably surfaces ENOSPC/EIO errors to callers.
+    fn flush(&mut self, _: &Request<'_>, ino: u64, fh: u64, _: u64, reply: ReplyEmpty) {
+        // Only commit on the closing WRITER handle when no other writer remains open.
+        // Concurrent readers (ffprobe, thumbnailers) must never trigger a mid-write commit!
+        let is_writer = self.open_handles.get(&fh).copied().unwrap_or(false);
+        if !is_writer {
+            reply.ok();
+            return;
+        }
         let writers = self.open_writers.get(&ino).copied().unwrap_or(0);
         let res = if writers <= 1 && self.dirty_inos.contains(&ino) {
             self.fsync_file(ino)
@@ -757,14 +785,13 @@ impl Filesystem for RemotePosixFs {
         &mut self,
         _: &Request<'_>,
         ino: u64,
-        _: u64,
-        flags: i32,
+        fh: u64,
+        _flags: i32,
         _: Option<u64>,
         _: bool,
         reply: ReplyEmpty,
     ) {
-        let acc = flags & libc::O_ACCMODE;
-        let is_writer = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+        let is_writer = self.open_handles.remove(&fh).unwrap_or(false);
         let mut last_writer = false;
         if is_writer {
             if let Some(cnt) = self.open_writers.get_mut(&ino) {
@@ -774,11 +801,8 @@ impl Filesystem for RemotePosixFs {
                     self.open_writers.remove(&ino);
                     last_writer = true;
                 }
-            } else {
-                last_writer = true;
             }
         }
-        // Only commit on last writer close; concurrent readers (e.g. thumbnailers/ffprobe) must not commit mid-write!
         if last_writer && self.dirty_inos.contains(&ino) {
             match self.fsync_file(ino) {
                 Ok(()) => reply.ok(),
@@ -876,6 +900,16 @@ impl Filesystem for RemotePosixFs {
                     } else {
                         format!("{to}/{}", old_k.strip_prefix(&prefix).unwrap())
                     };
+                    // Detach any overwritten destination inode so an old FD cannot clobber the replacement!
+                    if let Some(old_dst_ino) = self.path_to_ino.remove(&new_k) {
+                        if old_dst_ino != ino {
+                            self.ino_to_path.remove(&old_dst_ino);
+                            self.write_bufs.remove(&old_dst_ino);
+                            self.dirty_inos.remove(&old_dst_ino);
+                            self.sticky_errs.remove(&old_dst_ino);
+                            self.open_writers.remove(&old_dst_ino);
+                        }
+                    }
                     self.ino_to_path.insert(ino, new_k.clone());
                     self.path_to_ino.insert(new_k, ino);
                 }
@@ -923,8 +957,9 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         volume: opts.volume.clone(),
         token: opts.token,
         cache_ram_bytes: opts.cache_ram_bytes,
-        read_ahead_bytes: opts.read_ahead_bytes,
-        write_buffer_bytes: opts.write_buffer_bytes,
+        // Clamp client read-ahead <= 16 MiB and write buffer <= 32 MiB to match server limits.
+        read_ahead_bytes: opts.read_ahead_bytes.min(16 * 1024 * 1024),
+        write_buffer_bytes: opts.write_buffer_bytes.min(32 * 1024 * 1024),
         retry_timeout: opts.retry_timeout,
         uid: opts.uid,
         gid: opts.gid,
@@ -938,6 +973,8 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         dirty_inos: std::collections::HashSet::new(),
         sticky_errs: HashMap::new(),
         open_writers: HashMap::new(),
+        open_handles: HashMap::new(),
+        next_fh: 1,
     };
 
     // Fail closed if the remote volume is unreachable before mounting.

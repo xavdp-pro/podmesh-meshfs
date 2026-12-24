@@ -56,7 +56,7 @@ pub enum Commands {
     Get(GetArgs),
     /// Mount an experimental flat-file volume (one writer per file).
     Mount(MountArgs),
-    /// Mount a remote hierarchical POSIX volume via native FUSE (RemotePosixFs, Solo & Cluster-safe)
+    /// Mount a remote hierarchical POSIX volume via native FUSE (RemotePosixFs, Solo mode only)
     MountPosix(MountPosixArgs),
     /// Universal CAS Mark-and-Sweep Garbage Collector across MeshFS, MeshFS-S3, and PMBS
     Gc(GcArgs),

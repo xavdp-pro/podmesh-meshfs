@@ -96,6 +96,29 @@ fn posix_state(engine: &MeshFSEngine) -> &'static Mutex<PosixMetaState> {
     })
 }
 
+fn ensure_solo_mode(engine: &MeshFSEngine) -> Result<(), (StatusCode, &'static str)> {
+    if engine.cluster.get().is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            "RemotePosixFs POSIX mutations are Solo-mode only; OpenRaft cluster mode is not yet supported for /api/v1/meshfs/posix/*",
+        ));
+    }
+    Ok(())
+}
+
+static VOLUME_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn volume_lock(volume: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let table = VOLUME_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap();
+    Arc::clone(
+        guard
+            .entry(volume.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 fn persist_dirs(st: &PosixMetaState) -> io::Result<()> {
     let tmp = st
         .dirs_file
@@ -105,6 +128,11 @@ fn persist_dirs(st: &PosixMetaState) -> io::Result<()> {
     f.write_all(&bytes)?;
     f.sync_all()?;
     fs::rename(&tmp, &st.dirs_file)?;
+    if let Some(parent) = st.dirs_file.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -696,6 +724,9 @@ pub async fn posix_mkdir_handler(
     headers: HeaderMap,
     Json(body): Json<PosixPathBody>,
 ) -> Response {
+    if let Err((code, msg)) = ensure_solo_mode(&engine) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
     let caller = match require_posix_auth(&engine, &headers) {
         Ok(c) => c,
         Err((code, msg)) => return (code, Json(json!({"error": msg}))).into_response(),
@@ -915,6 +946,15 @@ pub async fn posix_write_handler(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if let Err((code, msg)) = ensure_solo_mode(&engine) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
+    {
+        let state = engine.state.read().await;
+        if !state.volumes.contains_key(&q.volume) {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": "volume not found"}))).into_response();
+        }
+    }
     if let Err(e) = ensure_parent_dirs(&engine, &q.volume, &rel) {
         return io_err_response(e);
     }
@@ -963,6 +1003,15 @@ pub async fn posix_truncate_handler(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if let Err((code, msg)) = ensure_solo_mode(&engine) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
+    {
+        let state = engine.state.read().await;
+        if !state.volumes.contains_key(&body.volume) {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": "volume not found"}))).into_response();
+        }
+    }
     if let Err(e) = ensure_parent_dirs(&engine, &body.volume, &rel) {
         return io_err_response(e);
     }
@@ -1009,6 +1058,9 @@ pub async fn posix_fsync_handler(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if let Err((code, msg)) = ensure_solo_mode(&engine) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
     let flock = file_lock(&body.volume, &rel);
     let _guard = flock.lock().await;
     match commit_staging_to_cas_locked(&engine, &body.volume, &rel).await {
@@ -1039,6 +1091,9 @@ pub async fn posix_unlink_handler(
         .allowed
     {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err((code, msg)) = ensure_solo_mode(&engine) {
+        return (code, Json(json!({"error": msg}))).into_response();
     }
     let flock = file_lock(&body.volume, &rel);
     let _guard = flock.lock().await;
@@ -1102,17 +1157,48 @@ pub async fn posix_rename_handler(
     if from == to {
         return Json(json!({"ok": true})).into_response();
     }
+    if let Err((code, msg)) = ensure_solo_mode(&engine) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
     // Reject self-nesting directory move (e.g. `mv a a/b`)
     if to.starts_with(&format!("{from}/")) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "cannot move directory into itself"}))).into_response();
     }
+    // Serialize all namespace mutations per volume so source/dest checks and moves are atomic.
+    let vlock = volume_lock(&body.volume);
+    let _vguard = vlock.lock().await;
 
-    // Commit staged source file or any staged descendants under `from/` BEFORE touching destination.
+    // Commit staged source file or any staged descendants under `from/` BEFORE checking types/existence.
     let from_prefix = format!("{from}/");
+    let to_prefix = format!("{to}/");
     let staged_matches: Vec<String> = list_staged_paths(&engine, &body.volume)
         .into_keys()
         .filter(|k| k == &from || k.starts_with(&from_prefix))
         .collect();
+    // Enforce descendant Delete ACL on directory rename before mutating anything.
+    {
+        let state = engine.state.read().await;
+        if let Some(vol) = state.volumes.get(&body.volume) {
+            for k in vol.files.keys().filter(|k| k.starts_with(&from_prefix)) {
+                if !engine
+                    .iam
+                    .evaluate_access(&body.volume, k, &caller, crate::iam::AccessOp::Delete)
+                    .allowed
+                {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+            }
+        }
+    }
+    for sp in &staged_matches {
+        if !engine
+            .iam
+            .evaluate_access(&body.volume, sp, &caller, crate::iam::AccessOp::Delete)
+            .allowed
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     for sp in staged_matches {
         let flock = file_lock(&body.volume, &sp);
         let _g = flock.lock().await;
@@ -1121,19 +1207,34 @@ pub async fn posix_rename_handler(
         }
     }
 
-    // Verify source actually exists (as file or dir) BEFORE deleting destination staging!
-    let src_exists = {
+    // Validate source/destination existence and POSIX type compatibility inside the volume lock.
+    let (src_is_file, src_is_dir, dst_is_file, dst_is_dir, dst_dir_nonempty) = {
         let state = engine.state.read().await;
         let vol_files = state.volumes.get(&body.volume).map(|v| &v.files);
-        let is_file = vol_files.is_some_and(|f| f.contains_key(&from));
+        let sf = vol_files.is_some_and(|f| f.contains_key(&from));
+        let df = vol_files.is_some_and(|f| f.contains_key(&to));
         let st_mtx = posix_state(&engine);
         let st = st_mtx.lock().unwrap();
         let empty = BTreeSet::new();
         let dirs = st.store.dirs.get(&body.volume).unwrap_or(&empty);
-        is_file || dir_exists_locked(dirs, vol_files, &from)
+        let sd = !sf && dir_exists_locked(dirs, vol_files, &from);
+        let dd = !df && dir_exists_locked(dirs, vol_files, &to);
+        let dd_nonempty = dd
+            && (vol_files.is_some_and(|f| f.keys().any(|k| k.starts_with(&to_prefix)))
+                || dirs.iter().any(|d| d.starts_with(&to_prefix)));
+        (sf, sd, df, dd, dd_nonempty)
     };
-    if !src_exists {
+    if !src_is_file && !src_is_dir {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if src_is_file && dst_is_dir {
+        return (StatusCode::CONFLICT, Json(json!({"error": "EISDIR: cannot overwrite directory with file"}))).into_response();
+    }
+    if src_is_dir && dst_is_file {
+        return (StatusCode::CONFLICT, Json(json!({"error": "ENOTDIR: cannot overwrite file with directory"}))).into_response();
+    }
+    if src_is_dir && dst_dir_nonempty {
+        return (StatusCode::CONFLICT, Json(json!({"error": "ENOTEMPTY: destination directory is not empty"}))).into_response();
     }
 
     // Safe to remove any stale staged destination file now that source is confirmed.
@@ -1247,7 +1348,7 @@ mod tests {
 
     #[test]
     fn validate_volume_name_rejects_unsafe_names() {
-        assert!(validate_volume_name("videos-angelina").is_ok());
+        assert!(validate_volume_name("media-work").is_ok());
         assert!(validate_volume_name("").is_err());
         assert!(validate_volume_name("..").is_err());
         assert!(validate_volume_name("a/b").is_err());
