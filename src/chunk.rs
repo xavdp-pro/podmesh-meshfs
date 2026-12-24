@@ -66,6 +66,17 @@ impl ChunkStore {
     pub fn with_peers(data_dir: &Path, peers: Vec<String>) -> io::Result<Self> {
         let chunks_dir = data_dir.join("chunks");
         fs::create_dir_all(&chunks_dir)?;
+        // Pre-create all 256 hex shard subdirectories once to avoid per-chunk create_dir_all + root fsync.
+        for b in 0u16..=0xff {
+            let sub = chunks_dir.join(format!("{:02x}", b));
+            if !sub.exists() {
+                let _ = fs::create_dir(&sub);
+            }
+        }
+        #[cfg(unix)]
+        if let Ok(d) = File::open(&chunks_dir) {
+            let _ = d.sync_all();
+        }
         Ok(Self {
             chunks_dir,
             peers,
@@ -78,10 +89,22 @@ impl ChunkStore {
         id.strip_prefix("blake3:").unwrap_or(id)
     }
 
+    /// Validates strict 64 lowercase hexadecimal BLAKE3 digest format.
+    pub fn is_valid_hex_id(clean: &str) -> bool {
+        clean.len() == 64
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+
     /// Resolves disk path for a given chunk hash: <chunks_dir>/<prefix>/<hash>
     pub fn chunk_path(&self, chunk_id: &str) -> PathBuf {
         let clean = Self::normalize_id(chunk_id);
-        let prefix = if clean.len() >= 2 { &clean[..2] } else { "xx" };
+        let prefix = if clean.len() >= 2 && clean[..2].bytes().all(|b| b.is_ascii_hexdigit()) {
+            &clean[..2]
+        } else {
+            "xx"
+        };
         self.chunks_dir.join(prefix).join(clean)
     }
 
@@ -90,9 +113,52 @@ impl ChunkStore {
         self.chunk_path(chunk_id).exists()
     }
 
+    /// Fast, atomic chunk write returning `(blake3_id, dirty_parent_dir_if_needed)`.
+    /// Uses `sync_data()` (fdatasync) and defers parent shard directory `sync_all()` so batched
+    /// commits sync each unique shard dir once instead of 3 serialized fsync barriers per chunk.
+    /// Always returns `Some(parent)` so concurrent dedup commits cannot skip the shard dir sync.
+    pub fn write_chunk_deferred_dir_sync(&self, data: &[u8]) -> io::Result<(String, Option<PathBuf>)> {
+        let digest = blake3_digest(data);
+        let target_file = self.chunk_path(&digest);
+        let parent = target_file.parent().expect("chunk parent").to_path_buf();
+        if let Ok(meta) = fs::symlink_metadata(&target_file) {
+            if meta.is_file() && meta.len() == data.len() as u64 && meta.len() <= CHUNK_SIZE as u64 {
+                return Ok((format!("blake3:{}", digest), Some(parent)));
+            }
+        }
+        if !parent.exists() {
+            fs::create_dir_all(&parent)?;
+        }
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_file =
+            target_file.with_extension(format!("tmp.{}.{}.{}", std::process::id(), seq, nanos));
+        {
+            let mut file = File::create(&tmp_file)?;
+            file.write_all(data)?;
+            file.sync_data()?;
+        }
+        fs::rename(tmp_file, &target_file)?;
+        Ok((format!("blake3:{}", digest), Some(parent)))
+    }
+
+    /// Sync a set of unique shard directories once (crash-consistency barrier for batched commits).
+    pub fn sync_shard_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
+        #[cfg(unix)]
+        for dir in dirs {
+            File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn write_verified_chunk_raw(&self, clean_digest: &str, data: &[u8]) -> io::Result<()> {
         let target_file = self.chunk_path(clean_digest);
-        if let Some(parent) = target_file.parent() {
+        let parent = target_file.parent().expect("chunk parent");
+        if !parent.exists() {
             fs::create_dir_all(parent)?;
         }
 
@@ -107,14 +173,13 @@ impl ChunkStore {
         {
             let mut file = File::create(&tmp_file)?;
             file.write_all(data)?;
-            file.sync_all()?;
+            file.sync_data()?;
         }
 
         fs::rename(tmp_file, &target_file)?;
         #[cfg(unix)]
         {
-            File::open(target_file.parent().expect("chunk parent"))?.sync_all()?;
-            File::open(&self.chunks_dir)?.sync_all()?;
+            File::open(parent)?.sync_all()?;
         }
         Ok(())
     }
@@ -124,11 +189,9 @@ impl ChunkStore {
         let digest = blake3_digest(data);
         let target_file = self.chunk_path(&digest);
 
-        if target_file.exists() {
-            if let Ok(existing) = fs::read(&target_file) {
-                if existing.len() <= CHUNK_SIZE && blake3_digest(&existing) == digest {
-                    return Ok(format!("blake3:{}", digest));
-                }
+        if let Ok(meta) = fs::metadata(&target_file) {
+            if meta.len() == data.len() as u64 && meta.len() <= CHUNK_SIZE as u64 {
+                return Ok(format!("blake3:{}", digest));
             }
         }
 
@@ -200,18 +263,24 @@ impl ChunkStore {
             ));
         }
         let target_file = self.chunk_path(chunk_id);
-        if !target_file.exists() {
-            if let Some(healed) = self.try_heal_from_peers(id) {
-                return Ok(healed);
+        let file = match File::open(&target_file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(healed) = self.try_heal_from_peers(id) {
+                    return Ok(healed);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Chunk not found on MeshFS: {}", chunk_id),
+                ));
             }
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Chunk not found on MeshFS: {}", chunk_id),
-            ));
-        }
-
-        let file = File::open(&target_file)?;
-        let mut buffer = Vec::new();
+            Err(e) => return Err(e),
+        };
+        let cap = file
+            .metadata()
+            .map(|m| m.len().min(CHUNK_SIZE as u64 + 1) as usize)
+            .unwrap_or(CHUNK_SIZE);
+        let mut buffer = Vec::with_capacity(cap);
         file.take(CHUNK_SIZE as u64 + 1).read_to_end(&mut buffer)?;
         if buffer.len() > CHUNK_SIZE {
             if let Some(healed) = self.try_heal_from_peers(id) {

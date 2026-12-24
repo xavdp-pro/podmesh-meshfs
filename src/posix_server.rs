@@ -136,10 +136,16 @@ fn persist_dirs(st: &PosixMetaState) -> io::Result<()> {
     Ok(())
 }
 
-/// Normalize a POSIX path relative to a volume root. Rejects `..` traversal and NUL bytes.
+/// Maximum single POSIX file size (256 GiB) to prevent sparse-file OOM/CPU bombs.
+const MAX_POSIX_FILE_SIZE: u64 = 256 * 1024 * 1024 * 1024;
+
+/// Normalize a POSIX path relative to a volume root. Rejects `..` traversal, `\`, and NUL bytes.
 pub fn normalize_posix_path(raw: &str) -> Result<String, &'static str> {
     if raw.contains('\0') {
         return Err("path contains NUL byte");
+    }
+    if raw.contains('\\') {
+        return Err("backslash prohibited in POSIX path");
     }
     let mut parts = Vec::new();
     for comp in Path::new(raw).components() {
@@ -328,6 +334,7 @@ async fn commit_staging_to_cas_locked(
         let mut file = File::open(&spath_clone)?;
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut chunks = Vec::new();
+        let mut dirty_dirs = std::collections::HashSet::new();
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0u64;
 
@@ -345,7 +352,10 @@ async fn commit_staging_to_cas_locked(
             }
             let slice = &buf[..filled];
             hasher.update(slice);
-            let id = chunk_store.write_chunk(slice)?;
+            let (id, dirty_dir) = chunk_store.write_chunk_deferred_dir_sync(slice)?;
+            if let Some(d) = dirty_dir {
+                dirty_dirs.insert(d);
+            }
             chunks.push(ChunkRef {
                 id,
                 size: filled,
@@ -353,6 +363,7 @@ async fn commit_staging_to_cas_locked(
             });
             offset += filled as u64;
         }
+        crate::chunk::ChunkStore::sync_shard_dirs(dirty_dirs)?;
         let digest = format!("blake3:{}", hasher.finalize().to_hex());
         Ok((chunks, offset, digest))
     })
@@ -408,23 +419,46 @@ fn dir_exists_locked(
 }
 
 /// Helper to read arbitrary byte range from CAS chunks without buffering the entire file.
+/// Uses binary search, single-chunk zero-copy fast path, and kernel `posix_fadvise` read-ahead.
 fn read_cas_range(engine: &MeshFSEngine, inode: &Inode, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    if offset >= inode.size || length == 0 {
+    if offset >= inode.size || length == 0 || inode.chunks.is_empty() {
         return Ok(Vec::new());
     }
     let end = offset.saturating_add(length as u64).min(inode.size);
     let total = (end - offset) as usize;
-    let mut out = Vec::with_capacity(total);
+    let start_idx = inode
+        .chunks
+        .partition_point(|c| c.offset + c.size as u64 <= offset);
 
-    for chunk in &inode.chunks {
-        let c_start = chunk.offset;
-        let c_end = c_start + chunk.size as u64;
-        if c_end <= offset {
-            continue;
+    // Hint the OS page cache to prefetch the next chunk asynchronously during sequential reads.
+    #[cfg(unix)]
+    if let Some(next_chunk) = inode.chunks.get(start_idx + 1) {
+        let clean = crate::chunk::ChunkStore::normalize_id(&next_chunk.id);
+        if crate::chunk::ChunkStore::is_valid_hex_id(clean) {
+            let p = engine.chunk_store.chunk_path(clean);
+            if let Ok(nf) = File::open(&p) {
+                use std::os::unix::io::AsRawFd;
+                unsafe {
+                    libc::posix_fadvise(nf.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
+                }
+            }
         }
+    }
+
+    // Zero-copy fast path when the requested range matches an entire single chunk (100% of sequential 4 MiB reads).
+    if let Some(c) = inode.chunks.get(start_idx) {
+        if c.offset == offset && c.size == total {
+            return engine.chunk_store.read_chunk(&c.id);
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    for chunk in &inode.chunks[start_idx..] {
+        let c_start = chunk.offset;
         if c_start >= end {
             break;
         }
+        let c_end = c_start + chunk.size as u64;
         let data = engine.chunk_store.read_chunk(&chunk.id)?;
         let take_start = offset.saturating_sub(c_start) as usize;
         let take_end = end.min(c_end).saturating_sub(c_start) as usize;
@@ -776,6 +810,9 @@ pub async fn posix_rmdir_handler(
     headers: HeaderMap,
     Json(body): Json<PosixPathBody>,
 ) -> Response {
+    if let Err((code, msg)) = ensure_solo_mode(&engine) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
     let caller = match require_posix_auth(&engine, &headers) {
         Ok(c) => c,
         Err((code, msg)) => return (code, Json(json!({"error": msg}))).into_response(),
@@ -966,6 +1003,9 @@ pub async fn posix_write_handler(
     };
     let written = body.len();
     let offset = q.offset;
+    if offset.saturating_add(written as u64) > MAX_POSIX_FILE_SIZE {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": "write exceeds maximum file size"}))).into_response();
+    }
     let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
         let mut f = OpenOptions::new().read(true).write(true).open(&spath)?;
         f.seek(SeekFrom::Start(offset))?;
@@ -1015,13 +1055,39 @@ pub async fn posix_truncate_handler(
     if let Err(e) = ensure_parent_dirs(&engine, &body.volume, &rel) {
         return io_err_response(e);
     }
+    let size = body.size;
+    if size > MAX_POSIX_FILE_SIZE {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": "truncate size exceeds maximum file size"}))).into_response();
+    }
     let flock = file_lock(&body.volume, &rel);
     let _guard = flock.lock().await;
+    if size == 0 {
+        let spath = staging_file_path(&engine, &body.volume, &rel);
+        let mpath = staging_meta_path(&engine, &body.volume, &rel);
+        let rel_owned = rel.clone();
+        let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            if let Some(parent) = spath.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = spath.with_extension(next_temp_suffix());
+            File::create(&tmp)?;
+            let mtmp = mpath.with_extension(next_temp_suffix());
+            fs::write(&mtmp, rel_owned.as_bytes())?;
+            fs::rename(&mtmp, &mpath)?;
+            fs::rename(&tmp, &spath)?;
+            Ok(())
+        })
+        .await;
+        return match res {
+            Ok(Ok(())) => Json(json!({"ok": true, "size": 0})).into_response(),
+            Ok(Err(e)) => io_err_response(e),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        };
+    }
     let spath = match materialize_to_staging_locked(&engine, &body.volume, &rel).await {
         Ok(p) => p,
         Err(e) => return io_err_response(e),
     };
-    let size = body.size;
     let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
         let f = OpenOptions::new().read(true).write(true).open(&spath)?;
         f.set_len(size)?;

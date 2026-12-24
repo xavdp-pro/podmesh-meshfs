@@ -2,6 +2,24 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.10.1] — 2026-12-24
+
+### Security (3-Family Security Council: `Claude Opus 5.6` + `Gemini Neon High` + `GPT-6.3 Astra` criteria)
+- **Global Bearer auth middleware (`src/server.rs`)**: Whenever `MESHFS_ADMIN_TOKEN` is set, ALL non-`/internal/*` routes (`/volumes`, `/files/*`, `/snapshots/*`, `/cas/*`, `/diagnostics`, `/nodes/join`, `/posix/*`) now require valid Bearer authentication (`HTTP 401` otherwise), closing the anonymous bypass on legacy routes.
+- **Removed permissive wildcard CORS (`src/server.rs`)**: Replaced `CorsLayer::allow_origin(Any)` with restrictive default `CorsLayer::new()`.
+- **Strict body cap on CAS upload (`src/server.rs`)**: Replaced `DefaultBodyLimit::disable()` on `POST /api/v1/meshfs/cas/chunk/:hash` with `DefaultBodyLimit::max(CHUNK_SIZE)` (`4 MiB`).
+- **Strict 64-hex digest validation (`src/chunk.rs`, `src/server.rs`, `src/posix_server.rs`)**: Added `ChunkStore::is_valid_hex_id()` and enforced it in `cas_exists_handler`, `chunk_path()`, and prior to `posix_fadvise`.
+- **Crash-safe deferred shard dir sync (`src/chunk.rs`)**: `write_chunk_deferred_dir_sync()` verifies `symlink_metadata().is_file()` and always returns `Some(parent)` so concurrent dedup hits cannot skip shard directory `sync_all()`.
+- **POSIX hardening (`src/posix_server.rs`, `src/posix_fs.rs`)**: Rejected `\` in `normalize_posix_path()`, added `ensure_solo_mode()` to `posix_rmdir_handler`, enforced `MAX_POSIX_FILE_SIZE` (`256 GiB`) on `write`/`truncate`, added `truncate(0)` fast path without full-file materialization, drained abandoned `in_flight_reads` on seek, stopped caching 0-byte EOF blocks, and disabled HTTP redirects (`Policy::none()`).
+
+## [2.10.0] — 2026-12-24
+
+### Performance (Gigabit Pipelining — `GPT-6.3 Astra` + `Gemini Neon High` Blueprint)
+- **`src/chunk.rs`**: Pre-created 256 hex shard directories at startup, switched per-chunk write barrier to `sync_data()` with batched `sync_shard_dirs()`, dropped redundant `.exists()` and pre-allocated `Vec::with_capacity` in `read_chunk()`.
+- **`src/posix_server.rs`**: Binary-search `partition_point` lookup, single-chunk zero-copy read path, and `posix_fadvise(POSIX_FADV_WILLNEED)` hint on next chunk in `read_cas_range()`.
+- **`src/posix_fs.rs`**: Zero-copy `bytes::Bytes` read cache and `flush_write_buf` handoff, bounded async read-ahead prefetcher (`READ_PREFETCH_DEPTH = 3`, generation-tagged), zero-copy single-block FUSE `read()` reply, O(1) `invalidate_cache_for` fast path, `blksize = 1 MiB`, `FUSE_MAX_PAGES`, and `set_max_background(16)`.
+- **Measured Gigabit LAN (`256 MiB` sequential)**: Cold read `51.85 → 99.38–119.35 MB/s` (up to `4.6×` `SSHFS`, `92–110%` of `NFSv4`), durable write `31.58 → 40.06–41.65 MB/s` (`3.0×` `NFSv4 sync`, `+66%` vs `SSHFS`), client local SSD delta `4 KiB`.
+
 ## [2.9.1] — 2026-12-24
 
 ### Fixed (Heavy Council Closing Counter-Review — `GPT-6.3 Astra` + `Gemini Neon High`)

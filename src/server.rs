@@ -84,12 +84,43 @@ pub struct UploadRequest {
     pub content_base64: String,
 }
 
+/// Global authentication middleware: whenever `MESHFS_ADMIN_TOKEN` is configured,
+/// reject unauthenticated requests across ALL non-`/internal/*` routes (closing bypasses
+/// on legacy `/files/*`, `/volumes`, `/snapshots`, `/cas/*`, `/diagnostics`, `/nodes/join`).
+async fn enforce_global_token_auth(
+    State(engine): State<MeshFSEngine>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    // Internal Raft peer routes perform their own cluster-token authentication.
+    if path.starts_with("/internal/") {
+        return next.run(req).await;
+    }
+    let token_required = std::env::var("MESHFS_ADMIN_TOKEN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if token_required {
+        match resolve_iam_caller(&engine, req.headers()) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"error": "missing Authorization Bearer token"})),
+                )
+                    .into_response();
+            }
+            Err((code, msg)) => {
+                return (code, Json(serde_json::json!({"error": msg}))).into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
 /// Builds the Axum Router with all compatible endpoints.
 pub fn create_router(engine: MeshFSEngine) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = CorsLayer::new();
 
     Router::new()
         .route("/internal/append", post(raft_append))
@@ -188,7 +219,7 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
             "/api/v1/meshfs/cas/chunk/:hash",
             get(cas_chunk_handler)
                 .post(cas_put_chunk_handler)
-                .layer(DefaultBodyLimit::disable()),
+                .layer(DefaultBodyLimit::max(crate::chunk::CHUNK_SIZE)),
         )
         .route("/api/v1/meshfs/cas/exists/:hash", get(cas_exists_handler))
         .route(
@@ -266,6 +297,10 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
             post(sentinel_discard_quarantine_handler),
         )
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            engine.clone(),
+            enforce_global_token_auth,
+        ))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .layer(cors)
         .with_state(engine)
@@ -2022,15 +2057,22 @@ async fn iam_check_handler(
 async fn cas_exists_handler(
     State(engine): State<MeshFSEngine>,
     axum::extract::Path(hash): axum::extract::Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let clean = crate::chunk::ChunkStore::normalize_id(&hash);
+    if !crate::chunk::ChunkStore::is_valid_hex_id(clean) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid chunk digest"})),
+        )
+            .into_response();
+    }
     let on_disk = engine.chunk_store.chunk_path(clean).exists();
     let exists = if let Some(c) = engine.cluster.get() {
         on_disk && c.has_blob(clean).await
     } else {
         on_disk
     };
-    Json(serde_json::json!({"ok": true, "hash": clean, "exists": exists}))
+    Json(serde_json::json!({"ok": true, "hash": clean, "exists": exists})).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]

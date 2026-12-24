@@ -19,12 +19,13 @@ use std::{
     ffi::OsStr,
     io,
     path::Path,
-    sync::Arc,
+    sync::mpsc::{self, Receiver},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const ATTR_TTL: Duration = Duration::from_secs(1);
 const ENTRY_TTL: Duration = Duration::from_secs(1);
+const READ_PREFETCH_DEPTH: usize = 3;
 
 #[derive(Debug, Clone, Deserialize)]
 struct RemoteStat {
@@ -94,10 +95,14 @@ pub struct RemotePosixFs {
     path_to_ino: HashMap<String, u64>,
     next_ino: u64,
 
-    // Bounded RAM-only read cache: (rel_path, aligned_block_offset) -> zero-copy Arc bytes
-    read_cache: HashMap<(String, u64), Arc<Vec<u8>>>,
+    // Bounded RAM-only read cache: (rel_path, aligned_block_offset) -> zero-copy Bytes
+    read_cache: HashMap<(String, u64), Bytes>,
     read_cache_order: VecDeque<(String, u64)>,
     read_cache_used: usize,
+    // Bounded async read-ahead prefetcher (depth READ_PREFETCH_DEPTH)
+    in_flight_reads: HashMap<(String, u64), (u64, Receiver<Result<Bytes, i32>>)>,
+    last_read_pos: Option<(String, u64)>,
+    cache_gen: u64,
 
     // Coalescing sequential write buffers keyed by fh/ino
     write_bufs: HashMap<u64, WriteBuf>,
@@ -132,6 +137,10 @@ impl RemotePosixFs {
     }
 
     fn invalidate_cache_for(&mut self, rel_path: &str) {
+        if self.read_cache.is_empty() && self.in_flight_reads.is_empty() {
+            return;
+        }
+        self.cache_gen = self.cache_gen.wrapping_add(1);
         let prefix = format!("{rel_path}/");
         self.read_cache.retain(|(p, _), v| {
             let remove = p == rel_path || p.starts_with(&prefix);
@@ -142,9 +151,11 @@ impl RemotePosixFs {
         });
         self.read_cache_order
             .retain(|(p, _)| p != rel_path && !p.starts_with(&prefix));
+        self.in_flight_reads
+            .retain(|(p, _), _| p != rel_path && !p.starts_with(&prefix));
     }
 
-    fn cache_put(&mut self, rel_path: &str, block_off: u64, data: Arc<Vec<u8>>) {
+    fn cache_put(&mut self, rel_path: &str, block_off: u64, data: Bytes) {
         if self.cache_ram_bytes == 0 || data.len() > self.cache_ram_bytes {
             return;
         }
@@ -186,7 +197,7 @@ impl RemotePosixFs {
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
-            blksize: 131072,
+            blksize: 1_048_576,
             flags: 0,
         }
     }
@@ -207,7 +218,7 @@ impl RemotePosixFs {
         }
     }
 
-    fn send_with_retry<F>(&self, build: F) -> Result<Vec<u8>, i32>
+    fn send_with_retry<F>(&self, build: F) -> Result<Bytes, i32>
     where
         F: Fn(&Client) -> reqwest::blocking::RequestBuilder,
     {
@@ -220,7 +231,7 @@ impl RemotePosixFs {
                     let status = resp.status().as_u16();
                     if (200..300).contains(&status) {
                         if let Ok(bytes) = resp.bytes() {
-                            return Ok(bytes.to_vec());
+                            return Ok(bytes);
                         }
                     } else if status == 404 {
                         return Err(libc::ENOENT);
@@ -264,19 +275,18 @@ impl RemotePosixFs {
     }
 
     fn flush_write_buf(&mut self, ino: u64) -> Result<(), i32> {
-        let Some((rel, off, payload)) = self.write_bufs.get(&ino).map(|wb| {
-            (
-                wb.rel_path.clone(),
-                wb.offset.to_string(),
-                Bytes::from(wb.data.clone()),
-            )
-        }) else {
+        let Some(wb) = self.write_bufs.get_mut(&ino) else {
             return Ok(());
         };
-        if payload.is_empty() {
+        if wb.data.is_empty() {
             self.write_bufs.remove(&ino);
             return Ok(());
         }
+        // Zero-copy handoff: move Vec into Bytes without cloning 4 MiB; restore Vec on error!
+        let rel = wb.rel_path.clone();
+        let off = wb.offset.to_string();
+        let raw = std::mem::take(&mut wb.data);
+        let payload = Bytes::from(raw);
         let res = self.send_with_retry(|c| {
             c.put(self.url("write"))
                 .query(&[
@@ -289,7 +299,7 @@ impl RemotePosixFs {
         });
         match res {
             Ok(_) => {
-                // Only remove buffered bytes AFTER the server confirms 2xx!
+                // Only remove buffered entry AFTER the server confirms 2xx!
                 self.write_bufs.remove(&ino);
                 self.dirty_inos.insert(ino);
                 self.invalidate_cache_for(&rel);
@@ -297,6 +307,9 @@ impl RemotePosixFs {
             }
             Err(e) => {
                 // Retain buffer and record sticky error so flush()/fsync() never report false success.
+                if let Some(wb_back) = self.write_bufs.get_mut(&ino) {
+                    wb_back.data = payload.to_vec();
+                }
                 self.sticky_errs.insert(ino, e);
                 Err(e)
             }
@@ -328,14 +341,91 @@ impl RemotePosixFs {
         Ok(())
     }
 
-    fn remote_read_block(&mut self, rel_path: &str, block_off: u64, len: usize) -> Result<Arc<Vec<u8>>, i32> {
-        let key = (rel_path.to_string(), block_off);
-        if let Some(hit) = self.read_cache.get(&key) {
-            return Ok(Arc::clone(hit));
+    fn spawn_prefetch(&mut self, rel_path: &str, block_off: u64, len: usize) {
+        if self.cache_ram_bytes == 0 || self.in_flight_reads.len() >= READ_PREFETCH_DEPTH {
+            return;
         }
+        let key = (rel_path.to_string(), block_off);
+        if self.read_cache.contains_key(&key) || self.in_flight_reads.contains_key(&key) {
+            return;
+        }
+        let client = self.client.clone();
+        let url = self.url("read");
+        let volume = self.volume.clone();
+        let path = rel_path.to_string();
+        let token = self.token.clone();
         let off_s = block_off.to_string();
         let len_s = len.to_string();
-        let bytes = Arc::new(self.send_with_retry(|c| {
+        let gen = self.cache_gen;
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut req = client.get(&url).query(&[
+                ("volume", volume.as_str()),
+                ("path", path.as_str()),
+                ("offset", off_s.as_str()),
+                ("length", len_s.as_str()),
+            ]);
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let res = match req.send() {
+                Ok(resp) if resp.status().is_success() => {
+                    resp.bytes().map_err(|_| libc::EIO)
+                }
+                Ok(resp) if resp.status().as_u16() == 404 => Err(libc::ENOENT),
+                Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => Err(libc::EACCES),
+                _ => Err(libc::EIO),
+            };
+            let _ = tx.send(res);
+        });
+        self.in_flight_reads.insert(key, (gen, rx));
+    }
+
+    fn remote_read_block(&mut self, rel_path: &str, block_off: u64, len: usize) -> Result<Bytes, i32> {
+        let key = (rel_path.to_string(), block_off);
+        let is_seq = self
+            .last_read_pos
+            .as_ref()
+            .is_some_and(|(p, prev_off)| p == rel_path && block_off == prev_off + len as u64);
+        self.last_read_pos = Some((rel_path.to_string(), block_off));
+
+        let data = if let Some(hit) = self.read_cache.get(&key) {
+            hit.clone()
+        } else if let Some((gen, rx)) = self.in_flight_reads.remove(&key) {
+            if gen == self.cache_gen {
+                match rx.recv() {
+                    Ok(Ok(bytes)) => {
+                        if !bytes.is_empty() {
+                            self.cache_put(rel_path, block_off, bytes.clone());
+                        }
+                        bytes
+                    }
+                    _ => self.fetch_read_block_sync(rel_path, block_off, len)?,
+                }
+            } else {
+                self.fetch_read_block_sync(rel_path, block_off, len)?
+            }
+        } else {
+            // Seeking away abandons stale prefetches — drain them so the prefetcher never wedges.
+            self.in_flight_reads.retain(|(p, off), (gen, _)| {
+                *gen == self.cache_gen && p == rel_path && *off > block_off
+            });
+            self.fetch_read_block_sync(rel_path, block_off, len)?
+        };
+
+        // Trigger bounded async read-ahead on sequential streaming if block was full.
+        if (is_seq || block_off == 0) && data.len() == len {
+            for k in 1..=READ_PREFETCH_DEPTH as u64 {
+                self.spawn_prefetch(rel_path, block_off + k * len as u64, len);
+            }
+        }
+        Ok(data)
+    }
+
+    fn fetch_read_block_sync(&mut self, rel_path: &str, block_off: u64, len: usize) -> Result<Bytes, i32> {
+        let off_s = block_off.to_string();
+        let len_s = len.to_string();
+        let bytes = self.send_with_retry(|c| {
             c.get(self.url("read"))
                 .query(&[
                     ("volume", self.volume.as_str()),
@@ -343,8 +433,10 @@ impl RemotePosixFs {
                     ("offset", off_s.as_str()),
                     ("length", len_s.as_str()),
                 ])
-        })?);
-        self.cache_put(rel_path, block_off, Arc::clone(&bytes));
+        })?;
+        if !bytes.is_empty() {
+            self.cache_put(rel_path, block_off, bytes.clone());
+        }
         Ok(bytes)
     }
 }
@@ -353,8 +445,11 @@ impl Filesystem for RemotePosixFs {
     fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
         let _ = config.set_max_write(1024 * 1024);
         let _ = config.set_max_readahead(4 * 1024 * 1024);
+        let _ = config.set_max_background(16);
         let _ = config.add_capabilities(
-            fuser::consts::FUSE_ASYNC_READ | fuser::consts::FUSE_BIG_WRITES,
+            fuser::consts::FUSE_ASYNC_READ
+                | fuser::consts::FUSE_BIG_WRITES
+                | fuser::consts::FUSE_MAX_PAGES,
         );
         Ok(())
     }
@@ -592,9 +687,31 @@ impl Filesystem for RemotePosixFs {
             return;
         };
         let block_size = self.read_ahead_bytes.max(131072) as u64;
+        let cur_start = offset as u64;
+        let end = cur_start.saturating_add(size as u64);
+
+        // Zero-copy fast path when the entire FUSE read sits inside a single cached 4 MiB block.
+        let first_block_off = (cur_start / block_size) * block_size;
+        if (end.saturating_sub(first_block_off)) <= block_size {
+            let block = match self.remote_read_block(&rel, first_block_off, block_size as usize) {
+                Ok(b) => b,
+                Err(e) => {
+                    reply.error(e);
+                    return;
+                }
+            };
+            let in_block = (cur_start - first_block_off) as usize;
+            if block.is_empty() || in_block >= block.len() {
+                reply.data(&[]);
+                return;
+            }
+            let take = (block.len() - in_block).min(size as usize);
+            reply.data(&block[in_block..in_block + take]);
+            return;
+        }
+
         let mut out = Vec::with_capacity(size as usize);
-        let mut cur = offset as u64;
-        let end = cur.saturating_add(size as u64);
+        let mut cur = cur_start;
 
         while cur < end {
             let block_off = (cur / block_size) * block_size;
@@ -939,6 +1056,7 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(15))
         .tcp_nodelay(true)
@@ -969,6 +1087,9 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         read_cache: HashMap::new(),
         read_cache_order: VecDeque::new(),
         read_cache_used: 0,
+        in_flight_reads: HashMap::new(),
+        last_read_pos: None,
+        cache_gen: 0,
         write_bufs: HashMap::new(),
         dirty_inos: std::collections::HashSet::new(),
         sticky_errs: HashMap::new(),
