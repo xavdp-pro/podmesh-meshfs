@@ -1,4 +1,4 @@
-# podmesh-meshfs (v2.13.0)
+# podmesh-meshfs (v2.14.2)
 
 > *"Look at what the modern Linux kernel already offers natively and harness it without intermediaries."* — Shaper OS Law  
 > **Universal Multi-Platform (Linux + Windows + macOS + Proxmox VE + Kubernetes CSI + iSCSI + TrueNAS + Synology + Podman) 4 MiB Content-Addressable & Distributed Storage Engine.**  
@@ -52,7 +52,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ```text
 +-----------------------------------------------------------------------+
-|                       podmesh-meshfs (v2.13.0)                        |
+|                       podmesh-meshfs (v2.14.2)                        |
 +-----------------------------------+-----------------------------------+
 |     Pure Rust Daemon (meshfs)     |    Standalone P2P (meshfs-p2p)    |
 |                                   |                                   |
@@ -74,7 +74,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 | Path | Description |
 | :--- | :--- |
-| `Cargo.toml` | Rust package manifest (`meshfs` v2.13.0) |
+| `Cargo.toml` | Rust package manifest (`meshfs` v2.14.2) |
 | `src/main.rs` | Binary entrypoint and runtime dispatcher |
 | `src/cli.rs` | Command-line interface parser (`clap`) |
 | `src/engine.rs` | Core storage engine, atomic writes, and `FICLONE` reflink execution |
@@ -91,7 +91,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/volume.rs` | Logical volume lifecycle and quota management |
 | `bin/meshfs-p2p` | Legacy v2.4.0 Peer-to-Peer script (SHA-256 CAS format, separate from Rust BLAKE3 CAS) |
 | `src/tls.rs` | Built-in TLS 1.3 (`rustls` + `AES-128-GCM`), auto ECDSA P-256 identity, and SPKI/cert pinning (`--tls-pin`, `--tls-tofu`) |
-| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.13.0_amd64.deb`) |
+| `packaging/build-deb-meshfs.sh` | Debian package builder (`podmesh-meshfs_2.14.2_amd64.deb`) |
 
 ---
 

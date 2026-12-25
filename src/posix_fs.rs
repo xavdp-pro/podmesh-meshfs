@@ -34,6 +34,32 @@ struct RemoteStat {
     size: u64,
     #[serde(default)]
     mtime: u64,
+    #[serde(default)]
+    digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RemoteCapabilities {
+    #[serde(default)]
+    mode: String,
+}
+
+/// Client-side dirty state for a file opened in OpenRaft cluster mode.
+/// Chunks stay strictly on the client until committed via `POST /cas/chunk/:hash`
+/// + `POST /files/commit-delta` (`expected_digest`), preventing leader-kill data loss.
+struct ClusterFileState {
+    rel_path: String,
+    /// Last known server BLAKE3 digest (`""` for a newly created file).
+    base_digest: String,
+    /// Logical file size including uncommitted writes/truncates.
+    size: u64,
+    /// Original server size at open/last commit (for reading untouched chunks).
+    base_size: u64,
+    /// Modified 4 MiB chunks keyed by chunk index (`offset / CHUNK_SIZE`).
+    dirty_chunks: BTreeMap<u64, Vec<u8>>,
+    /// Whether the file was explicitly truncated below `base_size`.
+    truncated: bool,
+    dirty: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,11 +107,11 @@ pub struct PosixMountOptions {
 }
 
 pub struct RemotePosixFs {
-    client: Client,
-    remote: String,
-    /// Optional multi-remote cluster endpoints with independent per-node TLS 1.3 clients.
+    /// Multi-remote endpoints with independent per-node TLS 1.3 clients.
     remotes: Vec<(String, Client)>,
     active_remote: std::sync::atomic::AtomicUsize,
+    /// True when mounted against an OpenRaft cluster (uses CAS-delta client commits).
+    cluster_mode: bool,
     volume: String,
     token: Option<String>,
     cache_ram_bytes: usize,
@@ -119,6 +145,8 @@ pub struct RemotePosixFs {
     /// Per-open-handle write mode keyed by unique `fh` (prevents reader closes from committing mid-write)
     open_handles: HashMap<u64, bool>,
     next_fh: u64,
+    /// Client-side dirty chunk buffers used in OpenRaft cluster mode.
+    cluster_files: HashMap<u64, ClusterFileState>,
 }
 
 impl RemotePosixFs {
@@ -237,9 +265,9 @@ impl RemotePosixFs {
         }
     }
 
-    fn send_with_retry<F>(&self, build: F) -> Result<Bytes, i32>
+    fn send_url_with_retry<F>(&self, conflict_errno: i32, build: F) -> Result<Bytes, i32>
     where
-        F: Fn(&Client) -> reqwest::blocking::RequestBuilder,
+        F: Fn(&str, &Client) -> reqwest::blocking::RequestBuilder,
     {
         let deadline = Instant::now() + self.retry_timeout;
         let mut backoff = Duration::from_millis(100);
@@ -249,8 +277,8 @@ impl RemotePosixFs {
                 .active_remote
                 .load(std::sync::atomic::Ordering::Relaxed)
                 % total_remotes;
-            let (_, ref active_client) = self.remotes[idx];
-            let req = self.auth(build(active_client));
+            let (ref active_base, ref active_client) = self.remotes[idx];
+            let req = self.auth(build(active_base.as_str(), active_client));
             match req.send() {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -263,7 +291,7 @@ impl RemotePosixFs {
                     } else if status == 401 || status == 403 {
                         return Err(libc::EACCES);
                     } else if status == 409 {
-                        return Err(libc::ENOTEMPTY);
+                        return Err(conflict_errno);
                     } else if status == 400 {
                         return Err(libc::EINVAL);
                     } else if status == 413 {
@@ -271,6 +299,8 @@ impl RemotePosixFs {
                     } else if status == 507 {
                         return Err(libc::ENOSPC);
                     } else if status == 503 && total_remotes > 1 {
+                        let body_snip = resp.text().unwrap_or_default();
+                        tracing::warn!(remote = %active_base, status, body = %body_snip, "MeshFS remote returned 503; rotating");
                         self.active_remote
                             .store((idx + 1) % total_remotes, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -290,17 +320,193 @@ impl RemotePosixFs {
         }
     }
 
+    fn send_with_retry<F>(&self, build: F) -> Result<Bytes, i32>
+    where
+        F: Fn(&Client) -> reqwest::blocking::RequestBuilder,
+    {
+        self.send_url_with_retry(libc::ENOTEMPTY, |_, c| build(c))
+    }
+
+    fn api_url(base: &str, api_path: &str) -> String {
+        format!("{}/api/v1/meshfs/{}", base.trim_end_matches('/'), api_path)
+    }
+
+    fn detect_cluster_mode(&self) -> bool {
+        let b = self.send_url_with_retry(libc::ESTALE, |base, c| {
+            c.get(Self::url_for(base, "capabilities"))
+        });
+        match b {
+            Ok(bytes) => serde_json::from_slice::<RemoteCapabilities>(&bytes)
+                .map(|r| r.mode == "cluster")
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    fn cas_chunk_exists(&self, clean_hex: &str) -> bool {
+        let path = format!("cas/exists/{clean_hex}");
+        match self.send_url_with_retry(libc::ESTALE, |base, c| c.get(Self::api_url(base, &path))) {
+            Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
+                .ok()
+                .and_then(|v| v.get("exists").and_then(|x| x.as_bool()))
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    fn cas_upload_chunk(&self, rel_path: &str, data: &[u8]) -> Result<String, i32> {
+        let clean = crate::chunk::blake3_digest(data);
+        let full = format!("blake3:{clean}");
+        if self.cas_chunk_exists(&clean) {
+            return Ok(full);
+        }
+        let path = format!("cas/chunk/{clean}");
+        let payload = data.to_vec();
+        self.send_url_with_retry(libc::ESTALE, |base, c| {
+            c.post(Self::api_url(base, &path))
+                .query(&[("volume", self.volume.as_str()), ("path", rel_path)])
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(payload.clone())
+        })?;
+        Ok(full)
+    }
+
+    fn cluster_commit_delta(
+        &self,
+        rel_path: &str,
+        size: u64,
+        digest: &str,
+        chunks: &[crate::chunk::ChunkRef],
+        expected_digest: Option<&str>,
+    ) -> Result<(), i32> {
+        let mut body = json!({
+            "volume": self.volume,
+            "path": rel_path,
+            "size": size,
+            "digest": digest,
+            "chunks": chunks,
+        });
+        if let Some(exp) = expected_digest {
+            body["expected_digest"] = json!(exp);
+        }
+        self.send_url_with_retry(libc::ESTALE, |base, c| {
+            c.post(Self::api_url(base, "files/commit-delta")).json(&body)
+        })?;
+        Ok(())
+    }
+
+    fn cluster_delete_file(&self, rel_path: &str, expected_digest: Option<&str>) -> Result<(), i32> {
+        let mut body = json!({
+            "volume": self.volume,
+            "path": rel_path,
+        });
+        if let Some(exp) = expected_digest {
+            body["expected_digest"] = json!(exp);
+        }
+        self.send_url_with_retry(libc::ESTALE, |base, c| {
+            c.post(Self::api_url(base, "files/delete")).json(&body)
+        })?;
+        Ok(())
+    }
+
+    fn read_remote_chunk(&self, rel_path: &str, chunk_idx: u64, len: usize) -> Result<Vec<u8>, i32> {
+        let off_s = (chunk_idx * crate::chunk::CHUNK_SIZE as u64).to_string();
+        let len_s = len.to_string();
+        let b = self.send_url_with_retry(libc::ESTALE, |base, c| {
+            c.get(Self::url_for(base, "read")).query(&[
+                ("volume", self.volume.as_str()),
+                ("path", rel_path),
+                ("offset", off_s.as_str()),
+                ("length", len_s.as_str()),
+            ])
+        })?;
+        Ok(b.to_vec())
+    }
+
+    fn cluster_commit_file(&mut self, ino: u64) -> Result<(), i32> {
+        let Some(cf) = self.cluster_files.get(&ino) else {
+            return Ok(());
+        };
+        if !cf.dirty {
+            return Ok(());
+        }
+        let rel_path = cf.rel_path.clone();
+        let base_digest = cf.base_digest.clone();
+        let size = cf.size;
+        let base_size = cf.base_size;
+        let truncated = cf.truncated;
+        let dirty_chunks = cf.dirty_chunks.clone();
+
+        let cs = crate::chunk::CHUNK_SIZE as u64;
+        let chunk_count = if size == 0 { 0 } else { (size + cs - 1) / cs };
+        let mut refs = Vec::with_capacity(chunk_count as usize);
+        let mut hasher = blake3::Hasher::new();
+
+        for idx in 0..chunk_count {
+            let expected_len = ((size - idx * cs).min(cs)) as usize;
+            let mut buf = if let Some(d) = dirty_chunks.get(&idx) {
+                d.clone()
+            } else if !truncated && idx * cs < base_size {
+                let avail = (base_size - idx * cs).min(cs) as usize;
+                self.read_remote_chunk(&rel_path, idx, avail)?
+            } else {
+                vec![0u8; expected_len]
+            };
+            buf.resize(expected_len, 0u8);
+            hasher.update(&buf);
+            let id = match self.cas_upload_chunk(&rel_path, &buf) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.sticky_errs.insert(ino, e);
+                    return Err(e);
+                }
+            };
+            refs.push(crate::chunk::ChunkRef {
+                id,
+                offset: idx * cs,
+                size: expected_len,
+            });
+        }
+
+        let file_digest = format!("blake3:{}", hasher.finalize().to_hex());
+        match self.cluster_commit_delta(
+            &rel_path,
+            size,
+            &file_digest,
+            &refs,
+            Some(base_digest.as_str()),
+        ) {
+            Ok(()) => {
+                if let Some(cf) = self.cluster_files.get_mut(&ino) {
+                    cf.base_digest = file_digest;
+                    cf.base_size = size;
+                    cf.dirty_chunks.clear();
+                    cf.truncated = false;
+                    cf.dirty = false;
+                }
+                self.dirty_inos.remove(&ino);
+                self.sticky_errs.remove(&ino);
+                self.invalidate_cache_for(&rel_path);
+                Ok(())
+            }
+            Err(e) => {
+                self.sticky_errs.insert(ino, e);
+                Err(e)
+            }
+        }
+    }
+
     fn remote_stat(&self, rel_path: &str) -> Result<RemoteStat, i32> {
-        let b = self.send_with_retry(|c| {
-            c.get(self.url("stat"))
+        let b = self.send_url_with_retry(libc::ENOTEMPTY, |base, c| {
+            c.get(Self::url_for(base, "stat"))
                 .query(&[("volume", self.volume.as_str()), ("path", rel_path)])
         })?;
         serde_json::from_slice(&b).map_err(|_| libc::EIO)
     }
 
     fn remote_readdir(&self, rel_path: &str) -> Result<Vec<RemoteDirEntry>, i32> {
-        let b = self.send_with_retry(|c| {
-            c.get(self.url("readdir"))
+        let b = self.send_url_with_retry(libc::ENOTEMPTY, |base, c| {
+            c.get(Self::url_for(base, "readdir"))
                 .query(&[("volume", self.volume.as_str()), ("path", rel_path)])
         })?;
         let r: RemoteReaddirResp = serde_json::from_slice(&b).map_err(|_| libc::EIO)?;
@@ -308,6 +514,9 @@ impl RemotePosixFs {
     }
 
     fn flush_write_buf(&mut self, ino: u64) -> Result<(), i32> {
+        if self.cluster_mode {
+            return Ok(());
+        }
         let Some(wb) = self.write_bufs.get_mut(&ino) else {
             return Ok(());
         };
@@ -350,6 +559,9 @@ impl RemotePosixFs {
     }
 
     fn fsync_file(&mut self, ino: u64) -> Result<(), i32> {
+        if self.cluster_mode {
+            return self.cluster_commit_file(ino);
+        }
         self.flush_write_buf(ino)?;
         if !self.dirty_inos.contains(&ino) {
             return self.sticky_errs.remove(&ino).map_or(Ok(()), Err);
@@ -527,6 +739,11 @@ impl Filesystem for RemotePosixFs {
                 if let Some(wb) = self.write_bufs.get(&ino) {
                     size = size.max(wb.offset + wb.data.len() as u64);
                 }
+                if let Some(cf) = self.cluster_files.get(&ino) {
+                    if cf.dirty {
+                        size = cf.size;
+                    }
+                }
                 reply.attr(&ATTR_TTL, &self.make_attr(ino, st.kind == "dir", size, st.mtime));
             }
             Ok(_) => reply.error(libc::ENOENT),
@@ -552,6 +769,18 @@ impl Filesystem for RemotePosixFs {
             return;
         };
         let rel = Self::join_path(&parent_path, name_str);
+        if self.cluster_mode {
+            let marker = format!("{rel}/{}", crate::offline::DIR_MARKER_FILENAME);
+            let empty_digest = format!("blake3:{}", crate::chunk::blake3_digest(&[]));
+            return match self.cluster_commit_delta(&marker, 0, &empty_digest, &[], Some("")) {
+                Ok(()) => {
+                    let ino = self.alloc_ino(&rel);
+                    reply.entry(&ENTRY_TTL, &self.make_attr(ino, true, 0, 0), 0);
+                }
+                Err(libc::ESTALE) => reply.error(libc::EEXIST),
+                Err(e) => reply.error(e),
+            };
+        }
         let body = json!({ "volume": self.volume, "path": rel });
         match self.send_with_retry(|c| c.post(self.url("mkdir")).json(&body)) {
             Ok(_) => {
@@ -572,6 +801,30 @@ impl Filesystem for RemotePosixFs {
             return;
         };
         let rel = Self::join_path(&parent_path, name_str);
+        if self.cluster_mode {
+            match self.remote_readdir(&rel) {
+                Ok(list) if !list.is_empty() => {
+                    reply.error(libc::ENOTEMPTY);
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    reply.error(e);
+                    return;
+                }
+            }
+            let marker = format!("{rel}/{}", crate::offline::DIR_MARKER_FILENAME);
+            return match self.cluster_delete_file(&marker, None) {
+                Ok(()) => {
+                    self.invalidate_cache_for(&rel);
+                    if let Some(ino) = self.path_to_ino.remove(&rel) {
+                        self.ino_to_path.remove(&ino);
+                    }
+                    reply.ok();
+                }
+                Err(e) => reply.error(e),
+            };
+        }
         let body = json!({ "volume": self.volume, "path": rel });
         match self.send_with_retry(|c| c.post(self.url("rmdir")).json(&body)) {
             Ok(_) => {
@@ -640,6 +893,32 @@ impl Filesystem for RemotePosixFs {
             let is_writer = acc == libc::O_WRONLY || acc == libc::O_RDWR;
             if is_writer {
                 *self.open_writers.entry(ino).or_insert(0) += 1;
+                if self.cluster_mode {
+                    if let Some(rel) = self.ino_to_path.get(&ino).cloned() {
+                        if let Ok(st) = self.remote_stat(&rel) {
+                            let trunc = (flags & libc::O_TRUNC) != 0;
+                            self.cluster_files.entry(ino).or_insert_with(|| ClusterFileState {
+                                rel_path: rel.clone(),
+                                base_digest: st.digest,
+                                size: if trunc { 0 } else { st.size },
+                                base_size: st.size,
+                                dirty_chunks: BTreeMap::new(),
+                                truncated: trunc,
+                                dirty: trunc,
+                            });
+                            if trunc {
+                                if let Some(cf) = self.cluster_files.get_mut(&ino) {
+                                    cf.size = 0;
+                                    cf.dirty_chunks.clear();
+                                    cf.truncated = true;
+                                    cf.dirty = true;
+                                }
+                                self.dirty_inos.insert(ino);
+                                self.invalidate_cache_for(&rel);
+                            }
+                        }
+                    }
+                }
             }
             let fh = self.next_fh;
             self.next_fh += 1;
@@ -669,6 +948,43 @@ impl Filesystem for RemotePosixFs {
             return;
         };
         let rel = Self::join_path(&parent_path, name_str);
+        if self.cluster_mode {
+            let empty_digest = format!("blake3:{}", crate::chunk::blake3_digest(&[]));
+            let expected = if (flags & libc::O_EXCL) != 0 {
+                Some("")
+            } else {
+                None
+            };
+            return match self.cluster_commit_delta(&rel, 0, &empty_digest, &[], expected) {
+                Ok(()) => {
+                    let ino = self.alloc_ino(&rel);
+                    let acc = flags & libc::O_ACCMODE;
+                    let is_writer = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+                    if is_writer {
+                        *self.open_writers.entry(ino).or_insert(0) += 1;
+                    }
+                    let fh = self.next_fh;
+                    self.next_fh += 1;
+                    self.open_handles.insert(fh, is_writer);
+                    self.cluster_files.insert(
+                        ino,
+                        ClusterFileState {
+                            rel_path: rel.clone(),
+                            base_digest: empty_digest,
+                            size: 0,
+                            base_size: 0,
+                            dirty_chunks: BTreeMap::new(),
+                            truncated: false,
+                            dirty: false,
+                        },
+                    );
+                    self.invalidate_cache_for(&rel);
+                    reply.created(&ENTRY_TTL, &self.make_attr(ino, false, 0, 0), 0, fh, 0);
+                }
+                Err(libc::ESTALE) => reply.error(libc::EEXIST),
+                Err(e) => reply.error(e),
+            };
+        }
         if (flags & libc::O_EXCL) != 0 {
             if let Ok(st) = self.remote_stat(&rel) {
                 if st.exists {
@@ -796,6 +1112,70 @@ impl Filesystem for RemotePosixFs {
         };
         let off = offset as u64;
 
+        if self.cluster_mode {
+            if !self.cluster_files.contains_key(&ino) {
+                let Ok(st) = self.remote_stat(&rel) else {
+                    reply.error(libc::EIO);
+                    return;
+                };
+                self.cluster_files.insert(
+                    ino,
+                    ClusterFileState {
+                        rel_path: rel.clone(),
+                        base_digest: st.digest,
+                        size: st.size,
+                        base_size: st.size,
+                        dirty_chunks: BTreeMap::new(),
+                        truncated: false,
+                        dirty: false,
+                    },
+                );
+            }
+            let cs = crate::chunk::CHUNK_SIZE as u64;
+            let mut written = 0usize;
+            while written < data.len() {
+                let cur_off = off + written as u64;
+                let idx = cur_off / cs;
+                let in_chunk = (cur_off % cs) as usize;
+                let take = (data.len() - written).min(crate::chunk::CHUNK_SIZE - in_chunk);
+
+                let need_load = self
+                    .cluster_files
+                    .get(&ino)
+                    .map(|cf| !cf.dirty_chunks.contains_key(&idx) && !cf.truncated && idx * cs < cf.base_size)
+                    .unwrap_or(false);
+                if need_load {
+                    let base_size = self.cluster_files.get(&ino).unwrap().base_size;
+                    let avail = (base_size - idx * cs).min(cs) as usize;
+                    match self.read_remote_chunk(&rel, idx, avail) {
+                        Ok(buf) => {
+                            if let Some(cf) = self.cluster_files.get_mut(&ino) {
+                                cf.dirty_chunks.insert(idx, buf);
+                            }
+                        }
+                        Err(e) => {
+                            reply.error(e);
+                            return;
+                        }
+                    }
+                }
+                if let Some(cf) = self.cluster_files.get_mut(&ino) {
+                    let buf = cf.dirty_chunks.entry(idx).or_default();
+                    if buf.len() < in_chunk + take {
+                        buf.resize(in_chunk + take, 0u8);
+                    }
+                    buf[in_chunk..in_chunk + take].copy_from_slice(&data[written..written + take]);
+                    cf.size = cf.size.max(cur_off + take as u64);
+                    cf.dirty = true;
+                }
+                written += take;
+            }
+            self.dirty_inos.insert(ino);
+            self.invalidate_cache_for(&rel);
+            reply.written(data.len() as u32);
+            return;
+        }
+
         if self.write_buffer_bytes == 0 {
             let off_s = off.to_string();
             let res = self.send_with_retry(|c| {
@@ -866,6 +1246,51 @@ impl Filesystem for RemotePosixFs {
         reply: ReplyAttr,
     ) {
         if let Some(new_size) = size {
+            if self.cluster_mode {
+                let Some(rel) = self.ino_to_path.get(&ino).cloned() else {
+                    reply.error(libc::ENOENT);
+                    return;
+                };
+                if !self.cluster_files.contains_key(&ino) {
+                    if let Ok(st) = self.remote_stat(&rel) {
+                        self.cluster_files.insert(
+                            ino,
+                            ClusterFileState {
+                                rel_path: rel.clone(),
+                                base_digest: st.digest,
+                                size: st.size,
+                                base_size: st.size,
+                                dirty_chunks: BTreeMap::new(),
+                                truncated: false,
+                                dirty: false,
+                            },
+                        );
+                    }
+                }
+                if let Some(cf) = self.cluster_files.get_mut(&ino) {
+                    let cs = crate::chunk::CHUNK_SIZE as u64;
+                    let keep_chunks = if new_size == 0 { 0 } else { (new_size + cs - 1) / cs };
+                    cf.dirty_chunks.retain(|&idx, _| idx < keep_chunks);
+                    if new_size > 0 && new_size % cs != 0 {
+                        let tail_idx = keep_chunks - 1;
+                        let tail_len = (new_size % cs) as usize;
+                        if let Some(buf) = cf.dirty_chunks.get_mut(&tail_idx) {
+                            if buf.len() > tail_len {
+                                buf.truncate(tail_len);
+                            }
+                        }
+                    }
+                    if new_size < cf.size {
+                        cf.truncated = true;
+                    }
+                    cf.size = new_size;
+                    cf.dirty = true;
+                }
+                self.dirty_inos.insert(ino);
+                self.invalidate_cache_for(&rel);
+                reply.attr(&ATTR_TTL, &self.make_attr(ino, false, new_size, 0));
+                return;
+            }
             if let Err(e) = self.flush_write_buf(ino) {
                 reply.error(e);
                 return;
@@ -974,6 +1399,23 @@ impl Filesystem for RemotePosixFs {
             return;
         };
         let rel = Self::join_path(&parent_path, name_str);
+        if self.cluster_mode {
+            return match self.cluster_delete_file(&rel, None) {
+                Ok(()) => {
+                    if let Some(ino) = self.path_to_ino.remove(&rel) {
+                        self.write_bufs.remove(&ino);
+                        self.cluster_files.remove(&ino);
+                        self.dirty_inos.remove(&ino);
+                        self.sticky_errs.remove(&ino);
+                        self.open_writers.remove(&ino);
+                        self.ino_to_path.remove(&ino);
+                    }
+                    self.invalidate_cache_for(&rel);
+                    reply.ok();
+                }
+                Err(e) => reply.error(e),
+            };
+        }
         let body = json!({ "volume": self.volume, "path": rel });
         match self.send_with_retry(|c| c.post(self.url("unlink")).json(&body)) {
             Ok(_) => {
@@ -1015,6 +1457,80 @@ impl Filesystem for RemotePosixFs {
         };
         let from = Self::join_path(&p1, n1);
         let to = Self::join_path(&p2, n2);
+        if self.cluster_mode {
+            let st = match self.remote_stat(&from) {
+                Ok(s) if s.exists => s,
+                Ok(_) => {
+                    reply.error(libc::ENOENT);
+                    return;
+                }
+                Err(e) => {
+                    reply.error(e);
+                    return;
+                }
+            };
+            if st.kind == "dir" {
+                // Full directory tree atomic rename requires the upcoming `RenameTree` Raft action.
+                reply.error(libc::ENOTSUP);
+                return;
+            }
+            if let Some(&ino) = self.path_to_ino.get(&from) {
+                if let Err(e) = self.cluster_commit_file(ino) {
+                    reply.error(e);
+                    return;
+                }
+            }
+            let cs = crate::chunk::CHUNK_SIZE as u64;
+            let count = if st.size == 0 { 0 } else { (st.size + cs - 1) / cs };
+            let mut refs = Vec::with_capacity(count as usize);
+            let mut hasher = blake3::Hasher::new();
+            for idx in 0..count {
+                let len = (st.size - idx * cs).min(cs) as usize;
+                let buf = match self.read_remote_chunk(&from, idx, len) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        reply.error(e);
+                        return;
+                    }
+                };
+                hasher.update(&buf);
+                let id = match self.cas_upload_chunk(&to, &buf) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        reply.error(e);
+                        return;
+                    }
+                };
+                refs.push(crate::chunk::ChunkRef {
+                    id,
+                    offset: idx * cs,
+                    size: len,
+                });
+            }
+            let digest = format!("blake3:{}", hasher.finalize().to_hex());
+            if let Err(e) = self.cluster_commit_delta(&to, st.size, &digest, &refs, None) {
+                reply.error(e);
+                return;
+            }
+            if from != to {
+                if let Err(e) = self.cluster_delete_file(&from, None) {
+                    reply.error(e);
+                    return;
+                }
+            }
+            if let Some(old_ino) = self.path_to_ino.remove(&from) {
+                self.ino_to_path.insert(old_ino, to.clone());
+                self.path_to_ino.insert(to.clone(), old_ino);
+                if let Some(cf) = self.cluster_files.get_mut(&old_ino) {
+                    cf.rel_path = to.clone();
+                    cf.base_digest = digest;
+                }
+            }
+            self.invalidate_cache_for(&from);
+            self.invalidate_cache_for(&to);
+            reply.ok();
+            return;
+        }
         let prefix = format!("{from}/");
         // Flush any buffered writes on `from` AND any descendants under `from/`.
         let to_flush: Vec<u64> = self
@@ -1142,18 +1658,15 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         let c = builder.build().map_err(io::Error::other)?;
         remotes.push((url, c));
     }
-    let (primary_remote, primary_client) = remotes[0].clone();
-
     let mut ino_to_path = BTreeMap::new();
     let mut path_to_ino = HashMap::new();
     ino_to_path.insert(1, String::new());
     path_to_ino.insert(String::new(), 1);
 
-    let fs = RemotePosixFs {
-        client: primary_client,
-        remote: primary_remote,
+    let mut fs = RemotePosixFs {
         remotes,
         active_remote: std::sync::atomic::AtomicUsize::new(0),
+        cluster_mode: false,
         volume: opts.volume.clone(),
         token: opts.token,
         cache_ram_bytes: opts.cache_ram_bytes,
@@ -1178,11 +1691,16 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         open_writers: HashMap::new(),
         open_handles: HashMap::new(),
         next_fh: 1,
+        cluster_files: HashMap::new(),
     };
 
     // Fail closed if the remote volume is unreachable before mounting.
     fs.remote_stat("")
         .map_err(|_| io::Error::other("remote MeshFS volume unreachable or unauthorized"))?;
+    fs.cluster_mode = fs.detect_cluster_mode();
+    if fs.cluster_mode {
+        tracing::info!(volume = %opts.volume, "RemotePosixFs mounted in OpenRaft cluster CAS-delta mode");
+    }
 
     let mut mount_opts = vec![
         MountOption::FSName(format!("meshfs-posix:{}", opts.volume)),

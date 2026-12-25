@@ -2,6 +2,25 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.14.2] — 2026-12-25
+
+### Fixed
+- **Prefixed `blake3:` digests in `RemotePosixFs` cluster CAS-delta mode (`src/posix_fs.rs`)**: `crate::chunk::blake3_digest()` returns bare hex; `cas_upload_chunk`, `mkdir`, and `create` now emit `blake3:<64-hex>` as required by `cluster::validate_layout()`.
+
+## [2.14.1] — 2026-12-25
+
+### Fixed
+- **Proper `HTTP 409 Conflict` mapping for `conflict_expected_digest_mismatch` (`src/cluster.rs`)**: `Cluster::dispatch()` now returns `io::ErrorKind::AlreadyExists` instead of `io::Error::other()` (`HTTP 503`), enabling instant `ESTALE` / `EEXIST` detection instead of 30s retry loops.
+- **Failover URL rotation (`src/posix_fs.rs`)**: `remote_stat()` and `remote_readdir()` now use `send_url_with_retry()` so both base URL and TLS 1.3 client rotate together on `503`/connect errors, with warning logs on `503` responses.
+
+## [2.14.0] — 2026-12-25
+
+### Added (Multi-Node OpenRaft `RemotePosixFs` — Phase 1b CAS-Delta Client Mode)
+- **Client-side CAS-delta commits (`src/posix_fs.rs`)**: Automatically detects `mode == "cluster"` via `GET /api/v1/meshfs/posix/capabilities`. Holds dirty `4 MiB` chunks strictly on the client until `fsync()` / last-writer `flush()`, uploads missing chunks via `POST /api/v1/meshfs/cas/chunk/:hash` (with `GET /cas/exists/:hash` dedup), and commits manifests via `POST /api/v1/meshfs/files/commit-delta` with `expected_digest` (eliminating leader-kill staging data loss).
+- **Offline `.meshfs-dir` directory operations**: `mkdir` and `rmdir` reuse `.meshfs-dir` markers with zero `MachineData` schema changes (`v2.5.9` compatible). `unlink` routes through `POST /api/v1/meshfs/files/delete`; single-file `rename` copies manifest references and deletes source (`dir` tree rename returns `ENOTSUP` until `RenameTree` Raft action).
+- **Capabilities (`src/posix_server.rs`)**: Advertises `"cluster_cas_delta"` in `/api/v1/meshfs/posix/capabilities`.
+- **Zero warnings, zero `v2.5.9` break**: Removed unused legacy fields on `RemotePosixFs`; `cluster::fingerprint()` and OpenRaft wire/snapshot formats remain untouched.
+
 ## [2.13.0] — 2026-12-24
 
 ### Added (Multi-Node RemotePosixFs Phase 1 — Unanimous 3-Family Heavy Council)

@@ -1989,6 +1989,12 @@ impl Cluster {
                 .map_err(err)?
         };
         if let Some(e) = value.get("error") {
+            if e.as_str() == Some("conflict_expected_digest_mismatch") {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "conflict_expected_digest_mismatch",
+                ));
+            }
             return Err(err(e));
         }
         Ok(value)

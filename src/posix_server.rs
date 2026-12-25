@@ -1545,7 +1545,7 @@ pub async fn posix_capabilities_handler(
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "mode": mode,
-        "features": ["posix_v1", "tls13_pinned", "multi_remote_client", "offline_dir_marker"]
+        "features": ["posix_v1", "tls13_pinned", "multi_remote_client", "offline_dir_marker", "cluster_cas_delta"]
     }))
     .into_response()
 }
