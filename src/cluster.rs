@@ -58,6 +58,13 @@ pub enum Action {
     StageChunk {
         hex: String,
     },
+    /// Metadata-only registration for a chunk already replicated out-of-band
+    /// via `PUT /internal/chunk-bin/:hash` (Phase 2 binary replication).
+    /// Only emitted when `MESHFS_CLUSTER_BINARY_CHUNKS=true` (v2.5.9 safe).
+    StageChunkRef {
+        id: String,
+        size: usize,
+    },
     CommitFile {
         volume: String,
         inode: Inode,
@@ -933,7 +940,10 @@ impl Machine {
         // Immutable CAS staging must not age the mutable operation whose
         // potentially large inode is still being assembled. Its metadata has
         // its own bounded cleanup cadence, without mutable replay authority.
-        if matches!(&c.action, Action::StageChunk { .. }) {
+        if matches!(
+            &c.action,
+            Action::StageChunk { .. } | Action::StageChunkRef { .. }
+        ) {
             let result = self.execute_action(s, c)?;
             s.staging_admissions += 1;
             if s.staging_admissions >= REPLAY_EPOCH_ADMISSIONS {
@@ -990,7 +1000,7 @@ impl Machine {
         let digest = blake3_digest(&serde_json::to_vec(&c.action).map_err(se)?);
         if !matches!(
             &c.action,
-            Action::StageChunk { .. } | Action::NbdLeaseRenew { .. }
+            Action::StageChunk { .. } | Action::StageChunkRef { .. } | Action::NbdLeaseRenew { .. }
         ) {
             if let Some((previous, result)) = s.seen.get(&c.id) {
                 return Ok(if previous == &digest {
@@ -1074,6 +1084,30 @@ impl Machine {
                 let existed = s.blobs.insert(id.clone(), bytes.len()).is_some();
                 if existed {
                     s.recent_staging.retain(|previous| previous != &id);
+                }
+                s.recent_staging.push_back(id.clone());
+                while s.recent_staging.len() > RECENT_STAGED_BLOBS {
+                    s.recent_staging.pop_front();
+                }
+                return Ok(json!(id));
+            }
+            Action::StageChunkRef { id, size } => {
+                if *size > CHUNK_SIZE {
+                    return Err(se("oversized staged chunk ref"));
+                }
+                let clean = crate::chunk::ChunkStore::normalize_id(id);
+                if !crate::chunk::ChunkStore::is_valid_hex_id(clean) {
+                    return Err(se("invalid staged chunk digest"));
+                }
+                let p = self.engine.chunk_store.chunk_path(clean);
+                let meta = std::fs::metadata(&p)
+                    .map_err(|_| se("staged chunk missing locally for StageChunkRef"))?;
+                if meta.len() as usize != *size {
+                    return Err(se("staged chunk size mismatch for StageChunkRef"));
+                }
+                let existed = s.blobs.insert(id.clone(), *size).is_some();
+                if existed {
+                    s.recent_staging.retain(|previous| previous != id);
                 }
                 s.recent_staging.push_back(id.clone());
                 while s.recent_staging.len() > RECENT_STAGED_BLOBS {
@@ -1998,6 +2032,66 @@ impl Cluster {
             return Err(err(e));
         }
         Ok(value)
+    }
+    /// Replicate a raw binary CAS chunk (<= 4 MiB) out-of-band to quorum peers
+    /// via `PUT /internal/chunk-bin/:hash`, then register only `(id, size)` in Raft.
+    /// Cuts wire bandwidth in half vs hex JSON and keeps Raft logs metadata-only.
+    pub async fn replicate_chunk_bin(&self, bytes: &[u8]) -> io::Result<String> {
+        if bytes.len() > CHUNK_SIZE {
+            return Err(err("chunk exceeds 4 MiB"));
+        }
+        let size = bytes.len();
+        let id = self.machine.engine.chunk_store.write_chunk(bytes)?;
+        let clean = crate::chunk::ChunkStore::normalize_id(&id).to_string();
+        let total = self.config.peers.len();
+        let quorum = total / 2 + 1;
+        let payload = bytes::Bytes::copy_from_slice(bytes);
+
+        let mut futs = Vec::new();
+        for (&peer_id, peer_url) in &self.config.peers {
+            if peer_id == self.config.node_id {
+                continue;
+            }
+            let url = format!(
+                "{}/internal/chunk-bin/{}",
+                peer_url.trim_end_matches('/'),
+                clean
+            );
+            let client = self.network.client.clone();
+            let token = self.network.token.clone();
+            let fp = self.network.fingerprint.clone();
+            let body = payload.clone();
+            futs.push(tokio::spawn(async move {
+                let res = client
+                    .put(&url)
+                    .timeout(std::time::Duration::from_secs(30))
+                    .bearer_auth(&*token)
+                    .header("x-meshfs-topology", fp.as_str())
+                    .header("content-type", "application/octet-stream")
+                    .body(body)
+                    .send()
+                    .await;
+                matches!(res, Ok(r) if r.status().is_success())
+            }));
+        }
+
+        let mut acked = 1usize; // self already wrote & fsynced locally
+        for f in futs {
+            if matches!(f.await, Ok(true)) {
+                acked += 1;
+            }
+        }
+        if acked < quorum {
+            return Err(err(format!(
+                "binary chunk quorum not reached ({acked}/{total}, need {quorum})"
+            )));
+        }
+        self.write(Action::StageChunkRef {
+            id: id.clone(),
+            size,
+        })
+        .await?;
+        Ok(id)
     }
     pub async fn local_read(&self, r: ReadRequest) -> Result<String, ReadError> {
         tokio::time::timeout(

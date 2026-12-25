@@ -1541,11 +1541,24 @@ pub async fn posix_capabilities_handler(
     } else {
         "solo"
     };
+    let mut features = vec![
+        "posix_v1",
+        "tls13_pinned",
+        "multi_remote_client",
+        "offline_dir_marker",
+        "cluster_cas_delta",
+    ];
+    if std::env::var("MESHFS_CLUSTER_BINARY_CHUNKS")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false)
+    {
+        features.push("binary_chunk_repl");
+    }
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "mode": mode,
-        "features": ["posix_v1", "tls13_pinned", "multi_remote_client", "offline_dir_marker", "cluster_cas_delta"]
+        "features": features
     }))
     .into_response()
 }

@@ -152,6 +152,11 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
         .route("/internal/health", post(raft_health))
         .route("/internal/inode", post(raft_inode))
         .route("/internal/chunk", post(raft_chunk))
+        .route(
+            "/internal/chunk-bin/:hash",
+            axum::routing::put(raft_chunk_bin_put)
+                .layer(DefaultBodyLimit::max(crate::chunk::CHUNK_SIZE)),
+        )
         .route("/internal/nbd_leases", post(raft_nbd_leases))
         // Quorum-backed NBD lease & epoch bundle endpoints (Lot 2.1)
         .route("/api/v1/meshfs/nbd/leases", get(nbd_leases_list_handler))
@@ -1437,6 +1442,50 @@ async fn raft_chunk(
     Json(c.local_chunk(&id)).into_response()
 }
 
+async fn raft_chunk_bin_put(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let _c = match internal_cluster(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let clean_expected = crate::chunk::ChunkStore::normalize_id(&hash);
+    if !crate::chunk::ChunkStore::is_valid_hex_id(clean_expected) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "invalid chunk digest"})),
+        )
+            .into_response();
+    }
+    if bytes.len() > crate::chunk::CHUNK_SIZE {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "chunk exceeds 4 MiB").into_response();
+    }
+    let actual_clean = crate::chunk::blake3_digest(&bytes);
+    if actual_clean != clean_expected {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "chunk_blake3_mismatch",
+                "expected": clean_expected,
+                "actual": actual_clean,
+            })),
+        )
+            .into_response();
+    }
+    if let Err(err) = e.chunk_store.write_chunk(&bytes) {
+        return unavailable(err);
+    }
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({"ok": true, "id": format!("blake3:{actual_clean}")})),
+    )
+        .into_response()
+}
+
 async fn live_inode_handler(
     State(e): State<MeshFSEngine>,
     headers: HeaderMap,
@@ -2190,12 +2239,21 @@ async fn cas_put_chunk_handler(
             .into_response();
     }
     if let Some(c) = engine.cluster.get() {
-        let hex_payload = hex::encode(&bytes);
-        if let Err(e) = c
-            .write(crate::cluster::Action::StageChunk { hex: hex_payload })
-            .await
-        {
-            return unavailable(e);
+        let use_binary = std::env::var("MESHFS_CLUSTER_BINARY_CHUNKS")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        if use_binary {
+            if let Err(e) = c.replicate_chunk_bin(&bytes).await {
+                return unavailable(e);
+            }
+        } else {
+            let hex_payload = hex::encode(&bytes);
+            if let Err(e) = c
+                .write(crate::cluster::Action::StageChunk { hex: hex_payload })
+                .await
+            {
+                return unavailable(e);
+            }
         }
     } else if let Err(e) = engine.chunk_store.write_chunk(&bytes) {
         return unavailable(e);

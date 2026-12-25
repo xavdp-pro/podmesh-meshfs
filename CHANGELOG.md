@@ -2,6 +2,14 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.15.0] — 2026-12-25
+
+### Added (Phase 2 — Raw Binary Out-of-Band Quorum Chunk Replication)
+- **Binary inter-node endpoint (`PUT /internal/chunk-bin/:hash`) (`src/server.rs`)**: Authenticated with the cluster Bearer token and `x-meshfs-topology` fingerprint, capped at `CHUNK_SIZE` (`4 MiB`), validates 64-hex BLAKE3 digest against raw payload bytes, and writes directly to `ChunkStore` without hex encoding or Raft log bloat.
+- **Metadata-only Raft registration (`Action::StageChunkRef { id, size }`) (`src/cluster.rs`)**: Opt-in via `MESHFS_CLUSTER_BINARY_CHUNKS=true` (default `false` for 100% `v2.5.9` rolling-upgrade compatibility). `Cluster::replicate_chunk_bin()` replicates raw `4 MiB` chunks in parallel to quorum peers (`30s` timeout) before committing only `(id, size)` (~120 bytes) through OpenRaft.
+- **Capabilities (`src/posix_server.rs`)**: Advertises `"binary_chunk_repl"` when `MESHFS_CLUSTER_BINARY_CHUNKS=true`.
+- **Live verified (`nucxav` 3-node HA)**: `8 MiB` (`2 × 4 MiB` binary chunks) written on `acer` and read back on `studio` with matching SHA-256 (`BINARY_HA_8M=PASS`), whereas hex-JSON `Action::StageChunk` timed out over the lossy WAN link.
+
 ## [2.14.2] — 2026-12-25
 
 ### Fixed
