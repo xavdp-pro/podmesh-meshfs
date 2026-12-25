@@ -2,6 +2,12 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.15.1] — 2026-12-25
+
+### Fixed (Snapshot Retry Amplification / Multi-GiB RAM Leak on Lossy WAN Links)
+- **Serialized incoming snapshot installs (`src/server.rs:raft_snapshot`)**: Added a single-permit `tokio::sync::Semaphore` (`try_acquire`, immediate `503` on overlap) and a `30s` timeout so concurrent retries from a leader cannot pile up gigabytes of JSON snapshot buffers on lagging followers.
+- **Serialized outgoing snapshot transfers + backoff (`src/cluster.rs:Peer::install_snapshot`)**: Added a single-permit semaphore and a `5s` failure backoff before retrying, halting tight `install_snapshot` retry storms over lossy WAN links (`nuc` ↔ `gbs-p4` had ballooned to `5.7 GiB` / `5.3 GiB` RSS).
+
 ## [2.15.0] — 2026-12-25
 
 ### Added (Phase 2 — Raw Binary Out-of-Band Quorum Chunk Replication)

@@ -1376,7 +1376,29 @@ async fn raft_snapshot(
         Ok(c) => c,
         Err(r) => return r,
     };
-    Json(c.raft.install_snapshot(r).await).into_response()
+    // Serialize snapshot installs to prevent concurrent retry storms from piling up
+    // multi-GiB JSON/buffer allocations on lossy WAN links.
+    static SNAP_INSTALL_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(_permit) = SNAP_INSTALL_SEM.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"ok": false, "error": "snapshot install already in progress"})),
+        )
+            .into_response();
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        c.raft.install_snapshot(r),
+    )
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({"ok": false, "error": "snapshot install timed out"})),
+        )
+            .into_response(),
+    }
 }
 async fn raft_write(
     State(e): State<MeshFSEngine>,

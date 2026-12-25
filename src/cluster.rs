@@ -1755,9 +1755,17 @@ impl RaftNetwork<Types> for Peer {
         req: InstallSnapshotRequest<Types>,
         _: RPCOption,
     ) -> Result<InstallSnapshotResponse<u64>, RpcErr<InstallSnapshotError>> {
-        self.network
-            .rpc(self.target, &self.node, "snapshot", req)
-            .await
+        // Bound concurrent outgoing snapshot transfers and back off on failure so a
+        // lagging follower on a lossy WAN link cannot trigger a multi-GiB retry storm.
+        static SNAP_SEND_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let _permit = SNAP_SEND_SEM.acquire().await.map_err(|_| {
+            RPCError::Unreachable(openraft::error::Unreachable::new(&se("snapshot semaphore closed")))
+        })?;
+        let res = self.network.rpc(self.target, &self.node, "snapshot", req).await;
+        if res.is_err() {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        res
     }
 }
 
