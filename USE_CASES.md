@@ -1,4 +1,4 @@
-# MeshFS Architecture & Operational Use Cases (v2.3.0)
+# MeshFS Architecture & Operational Use Cases (v2.15.1)
 
 > **Document Classification**: Public Engineering Specification  
 > **Status**: Verified & Qualified on Physical Iron (Shaper OS Rule 38 & Rule 0G)  
@@ -133,3 +133,69 @@ All benchmarks recorded on real hardware (Debian 13, NVMe PCIe Gen4 storage, Wir
 | **Dynamic Chunk Loss Self-Healing** | **0.64 s** (16 MB / 4 chunks) | < 5.0 s | **PASS** |
 | **Data Integrity Verification** | **100% Bit-Exact (v2.4.x SHA-256 era)** | 100% | **PASS (Zero Bit Drift)** |
 | **Exposed Public WAN Ports** | **0 (Strict GEM-001)** | 0 | **PASS** |
+
+---
+
+### 4. Thin-SSD Workstation Remote Storage (`RemotePosixFs` Solo + Pinned TLS 1.3, `v2.12.0+`)
+
+#### Objective
+Give a workstation with a nearly full local SSD transparent, encrypted access to a remote LAN/VPN server storage volume with **zero local video duplication** and native POSIX compatibility (`FFmpeg`, editors, AI agents).
+
+#### How It Works
+1. The server runs `meshfs daemon` in Solo mode with `--tls-mode self-signed --tls-port 7444` (TLS 1.3 only, `TLS13_AES_128_GCM_SHA256` prioritized for AES-NI, auto-generated ECDSA P-256 identity).
+2. The Linux client mounts via `meshfs mount-posix --remote https://<host>:7444 --tls-pin sha256:<hex> --volume <vol> --cache-ram-mb 64 --read-ahead-kb 4096 --write-buffer-mb 4 /path/to/mount`.
+3. The underlying empty mountpoint directory is locked (`root:root 0555`, `chattr +i`) so writes fail explicitly if the mount drops rather than silently filling the local SSD.
+4. Optional mDNS hostname (`<host>.local`) handles DHCP IP transitions seamlessly across Ethernet/Wi-Fi.
+
+#### Measured Gigabit LAN Performance (`256 MiB` sequential, `v2.12.0` TLS 1.3 AES-128-GCM)
+
+| Transport | Write (durable) | Cold Read | Client SSD Delta |
+| :--- | :---: | :---: | :---: |
+| `SSHFS` (baseline) | `25.04 MB/s` | `26.01 MB/s` | — |
+| `NFSv4 (sync)` (baseline) | `13.62 MB/s` | `107.70 MB/s` | — |
+| **MeshFS `RemotePosixFs` (HTTP, `v2.10.1`)** | **`40.06–41.65 MB/s`** | **`99.38 MB/s`** (`119.35 MB/s` warm) | `4–12 KiB` |
+| **MeshFS `RemotePosixFs` (TLS 1.3, `v2.12.0`)** | **`38.34 MB/s`** | **`96.35 MB/s`** | `4–12 KiB` (`~8.7 MiB` RSS) |
+
+---
+
+### 5. Multi-Node OpenRaft HA POSIX Share (`cluster_cas_delta` + Binary Replication, `v2.15.1`)
+
+#### Objective
+Expose a hierarchical POSIX share backed by an odd-node OpenRaft quorum (`3+` nodes) with automatic leader failover, optimistic concurrency (`HTTP 409 → ESTALE`), and **out-of-band raw binary chunk replication** that keeps Raft logs metadata-only.
+
+#### How It Works
+1. **Opt-in binary replication (`MESHFS_CLUSTER_BINARY_CHUNKS=true`, default `false` for `v2.5.9` rolling upgrades)**:
+   - Clients push missing `4 MiB` chunks directly via `POST /api/v1/meshfs/cas/chunk/:hash` (deduped via `GET /cas/exists/:hash`).
+   - The receiving node replicates raw binary bytes in parallel via `PUT /internal/chunk-bin/:hash` (authenticated with cluster Bearer token + `x-meshfs-topology` fingerprint) and records only `(id, size)` via `Action::StageChunkRef` (~120 bytes in Raft instead of `8 MiB` hex JSON).
+2. **Client-side dirty chunks & conflict safety**: Dirty `4 MiB` chunks stay strictly on the client until `fsync()` / last-writer `flush()`, then commit via `POST /api/v1/meshfs/files/commit-delta` with `expected_digest`. Two concurrent writers yield one winner and one `HTTP 409 Conflict` (`ESTALE`).
+3. **Empty directories**: Reuse `.meshfs-dir` markers (`src/offline.rs`), hidden from `readdir`, with zero `MachineData` schema change.
+4. **Multi-remote client failover (`v2.13.0+`)**: Pass comma-separated `--remote url1,url2,url3` (and matching `--tls-pin` entries). Place low-latency datacenter nodes first when clients sit behind lossy home/WAN links.
+5. **Bounded snapshot memory (`v2.15.1`)**: Incoming and outgoing `install_snapshot` RPCs are serialized (`Semaphore(1)` with `30s` timeout and `5s` failure backoff) so lagging followers on lossy WAN links cannot trigger multi-GiB retry storms.
+
+#### Verified Operational Baseline (`v2.15.1`)
+- **Steady-state RAM per node**: **`~17–18 MiB` RSS** (down from `5.7 GiB` prior to `v2.15.1` + binary-only Raft logs).
+- **8 MiB (`2 × 4 MiB` binary chunks) cross-client write → read**: bit-exact SHA-256 match (`PASS`), where hex-JSON `Action::StageChunk` previously timed out over lossy WAN links.
+
+---
+
+### 6. Hybrid Laptop + Server HA Document Vault (5-Node Odd Quorum + Sparse Loopbacks)
+
+#### Objective
+Protect small, high-value administrative documents/invoices across both **always-on datacenter/home servers** and **occasionally offline laptops** without requiring repartitioning or losing write quorum when laptops sleep.
+
+#### Reference Pattern
+- **3 always-on nodes** (dedicated LVM/ext4 backends, e.g. `10 GiB` each) + **2 laptops** (each backed by a sparse `10 GiB` ext4 loopback image `/var/lib/meshfs-<instance>.img` with `loop,defaults,noatime,nofail` in `/etc/fstab` — consuming only actual written bytes, e.g. `~70 MiB` initially).
+- **Quorum (`3/5`)**: Even when **both** laptops are powered off simultaneously, the 3 always-on servers retain quorum and continue serving reads and writes over the encrypted WireGuard overlay.
+- **Offline laptop workflow**: For pure disconnected editing, pair with `meshfs offline` (3-way Merkle reconciliation and `.meshfs-dir` preservation) rather than forcing Raft writes from an offline node.
+
+---
+
+### Use Case Selection Matrix
+
+| Scenario | Recommended Mode | Transport | Typical Client Disk |
+| :--- | :--- | :--- | :--- |
+| Thin-SSD workstation media/video editing | **Solo `RemotePosixFs`** (`v2.12.0+`) | Pinned TLS 1.3 (`:7444`) | Zero spill (RAM-only cache) |
+| Offline-first travel laptop | **Hybrid / `offline.rs`** | WireGuard / HTTP(S) | Selected pinned dirs |
+| Small critical documents (invoices/admin) | **5-node OpenRaft HA** + sparse loopbacks | WireGuard (`wg-*`) | Minimal sparse image (`10 GiB` max) |
+| Shared HA media/team POSIX volume | **3-node OpenRaft HA + `binary_chunk_repl`** (`v2.15.1`) | WireGuard + multi-remote failover | Zero spill (RAM-only cache) |
+| Existing `v2.5.9` production fleet | Keep default `MESHFS_CLUSTER_BINARY_CHUNKS=false` | WireGuard | Unchanged (`cluster::fingerprint()` preserved) |
