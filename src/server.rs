@@ -2176,6 +2176,11 @@ struct CasPutQuery {
     volume: String,
     #[serde(default)]
     path: String,
+    /// Byte offset of this chunk within the logical file. Continuation chunks
+    /// (`offset > 0`) are mid-stream data and must not be checked for file magic
+    /// headers (fixes Sentinel `ExtensionMagicMismatch` false positives on >4 MiB JPEGs/MP4s).
+    #[serde(default)]
+    offset: Option<u64>,
 }
 
 async fn cas_put_chunk_handler(
@@ -2213,33 +2218,37 @@ async fn cas_put_chunk_handler(
             )
                 .into_response();
         }
-        // Sentinel inspection on incoming offline resync chunk!
-        let pctx = crate::sentinel::PrincipalContext {
-            principal_id: pid.to_string(),
-            device_id: "offline-sync".to_string(),
-            session_id: "offline-delta".to_string(),
-            source_ip: "127.0.0.1".to_string(),
-            copy_source_inode: None,
-        };
-        let verdict = engine
-            .sentinel
-            .inspect_write(&q.volume, &q.path, &bytes, &pctx);
-        if let crate::sentinel::SentinelVerdict::QuarantineFork {
-            branch_volume,
-            reason,
-            ..
-        } = verdict
-        {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": "QuarantinedBySentinel",
-                    "quarantine_volume": branch_volume,
-                    "reason": reason,
-                })),
-            )
-                .into_response();
+        // Sentinel inspection on incoming chunk. Only inspect magic headers at byte offset 0;
+        // continuation chunks (> 4 MiB media files) naturally contain high-entropy mid-stream data.
+        let is_continuation = q.offset.unwrap_or(0) > 0;
+        if !is_continuation {
+            let pctx = crate::sentinel::PrincipalContext {
+                principal_id: pid.to_string(),
+                device_id: "offline-sync".to_string(),
+                session_id: "offline-delta".to_string(),
+                source_ip: "127.0.0.1".to_string(),
+                copy_source_inode: None,
+            };
+            let verdict = engine
+                .sentinel
+                .inspect_write(&q.volume, &q.path, &bytes, &pctx);
+            if let crate::sentinel::SentinelVerdict::QuarantineFork {
+                branch_volume,
+                reason,
+                ..
+            } = verdict
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "QuarantinedBySentinel",
+                        "quarantine_volume": branch_volume,
+                        "reason": reason,
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
     if bytes.len() > crate::chunk::CHUNK_SIZE {

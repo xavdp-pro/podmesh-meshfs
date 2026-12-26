@@ -12,7 +12,7 @@ set -euo pipefail
 umask 0022
 
 PKG_NAME="podmesh-meshfs"
-PKG_VERSION="2.15.1"
+PKG_VERSION="2.15.2"
 PKG_ARCH="amd64"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$(mktemp -d /tmp/build-${PKG_NAME}.XXXXXX)"

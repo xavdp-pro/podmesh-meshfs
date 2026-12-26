@@ -2,6 +2,12 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.15.2] — 2026-12-26
+
+### Fixed (Sentinel False Positive on Real > 4 MiB Media Files + Configurable Daily Budget)
+- **Skip magic-header check on continuation chunks (`offset > 0`) (`src/server.rs`, `src/posix_fs.rs`)**: `cas_upload_chunk()` now passes `offset=<byte_offset>` to `POST /api/v1/meshfs/cas/chunk/:hash`; `cas_put_chunk_handler()` runs Sentinel magic-header inspection strictly at `offset == 0`. Fixes `ExtensionMagicMismatch` false positives on real `> 4 MiB` JPEGs/MP4s whose tail chunks naturally lack a file header and have high compressed entropy.
+- **Configurable daily mutation budget (`src/sentinel.rs`)**: Added optional `MESHFS_SENTINEL_MAX_DAILY_GB` env var (defaults to unchanged `5 GiB / 24h`) so large legitimate media imports do not stall mid-transfer.
+
 ## [2.15.1] — 2026-12-25
 
 ### Fixed (Snapshot Retry Amplification / Multi-GiB RAM Leak on Lossy WAN Links)

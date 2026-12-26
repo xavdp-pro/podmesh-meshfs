@@ -354,17 +354,22 @@ impl RemotePosixFs {
         }
     }
 
-    fn cas_upload_chunk(&self, rel_path: &str, data: &[u8]) -> Result<String, i32> {
+    fn cas_upload_chunk(&self, rel_path: &str, offset: u64, data: &[u8]) -> Result<String, i32> {
         let clean = crate::chunk::blake3_digest(data);
         let full = format!("blake3:{clean}");
         if self.cas_chunk_exists(&clean) {
             return Ok(full);
         }
         let path = format!("cas/chunk/{clean}");
+        let off_s = offset.to_string();
         let payload = data.to_vec();
         self.send_url_with_retry(libc::ESTALE, |base, c| {
             c.post(Self::api_url(base, &path))
-                .query(&[("volume", self.volume.as_str()), ("path", rel_path)])
+                .query(&[
+                    ("volume", self.volume.as_str()),
+                    ("path", rel_path),
+                    ("offset", off_s.as_str()),
+                ])
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(payload.clone())
         })?;
@@ -454,7 +459,7 @@ impl RemotePosixFs {
             };
             buf.resize(expected_len, 0u8);
             hasher.update(&buf);
-            let id = match self.cas_upload_chunk(&rel_path, &buf) {
+            let id = match self.cas_upload_chunk(&rel_path, idx * cs, &buf) {
                 Ok(id) => id,
                 Err(e) => {
                     self.sticky_errs.insert(ino, e);
@@ -1494,7 +1499,7 @@ impl Filesystem for RemotePosixFs {
                     }
                 };
                 hasher.update(&buf);
-                let id = match self.cas_upload_chunk(&to, &buf) {
+                let id = match self.cas_upload_chunk(&to, idx * cs, &buf) {
                     Ok(i) => i,
                     Err(e) => {
                         reply.error(e);

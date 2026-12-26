@@ -1012,7 +1012,12 @@ impl SentinelEngine {
         state: &'a mut SentinelState,
         volume: &str,
     ) -> &'a mut VolumeSentinelState {
-        let budget = self.default_mutation_budget_bytes;
+        let budget = std::env::var("MESHFS_SENTINEL_MAX_DAILY_GB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&gb| gb > 0)
+            .map(|gb| gb.saturating_mul(1024 * 1024 * 1024))
+            .unwrap_or(self.default_mutation_budget_bytes);
         let q_max = self.default_max_quarantine_bytes;
         let tarpit = self.default_tarpit_delay_ms;
         state
