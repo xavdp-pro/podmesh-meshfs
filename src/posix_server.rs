@@ -1541,12 +1541,20 @@ pub async fn posix_capabilities_handler(
     } else {
         "solo"
     };
+    let applied_index: Option<u64> = engine.cluster.get().and_then(|c| {
+        c.raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|id| id.index)
+    });
     let mut features = vec![
         "posix_v1",
         "tls13_pinned",
         "multi_remote_client",
         "offline_dir_marker",
         "cluster_cas_delta",
+        "smart_routing",
     ];
     if std::env::var("MESHFS_CLUSTER_BINARY_CHUNKS")
         .map(|v| v == "true" || v == "1")
@@ -1558,6 +1566,7 @@ pub async fn posix_capabilities_handler(
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "mode": mode,
+        "applied_index": applied_index,
         "features": features
     }))
     .into_response()

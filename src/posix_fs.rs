@@ -43,6 +43,27 @@ struct RemoteStat {
 struct RemoteCapabilities {
     #[serde(default)]
     mode: String,
+    #[serde(default)]
+    applied_index: Option<u64>,
+}
+
+/// Pick the lowest-RTT reachable peer that is not lagging behind `max_applied`.
+/// Legacy peers omitting `applied_index` remain eligible when no newer peer exists.
+pub fn select_best_peer_idx(probes: &[(usize, Duration, Option<u64>)]) -> Option<usize> {
+    if probes.is_empty() {
+        return None;
+    }
+    let max_applied = probes.iter().filter_map(|(_, _, a)| *a).max();
+    let best = probes
+        .iter()
+        .filter(|(_, _, a)| match (max_applied, *a) {
+            (Some(max_idx), Some(idx)) => idx >= max_idx,
+            (Some(_), None) => false,
+            (None, _) => true,
+        })
+        .min_by_key(|(_, rtt, _)| *rtt)
+        .or_else(|| probes.iter().min_by_key(|(_, rtt, _)| *rtt))?;
+    Some(best.0)
 }
 
 /// Client-side dirty state for a file opened in OpenRaft cluster mode.
@@ -110,7 +131,12 @@ pub struct PosixMountOptions {
 pub struct RemotePosixFs {
     /// Multi-remote endpoints with independent per-node TLS 1.3 clients.
     remotes: Vec<(String, Client)>,
+    /// Preferred endpoint index for writes / Leader failover.
     active_remote: std::sync::atomic::AtomicUsize,
+    /// Lowest-RTT up-to-date endpoint index selected for reads (P2P smart routing).
+    active_read_remote: std::sync::atomic::AtomicUsize,
+    /// Timestamp of last RTT proximity probe across peers.
+    last_rtt_probe: std::sync::Mutex<Option<Instant>>,
     /// True when mounted against an OpenRaft cluster (uses CAS-delta client commits).
     cluster_mode: bool,
     volume: String,
@@ -421,7 +447,7 @@ impl RemotePosixFs {
     fn read_remote_chunk(&self, rel_path: &str, chunk_idx: u64, len: usize) -> Result<Vec<u8>, i32> {
         let off_s = (chunk_idx * crate::chunk::CHUNK_SIZE as u64).to_string();
         let len_s = len.to_string();
-        let b = self.send_url_with_retry(libc::ESTALE, |base, c| {
+        let b = self.send_read_with_retry(|base, c| {
             c.get(Self::url_for(base, "read")).query(&[
                 ("volume", self.volume.as_str()),
                 ("path", rel_path),
@@ -527,8 +553,118 @@ impl RemotePosixFs {
         }
     }
 
+    fn active_read_endpoint(&self) -> (&str, &Client) {
+        let idx = self
+            .active_read_remote
+            .load(std::sync::atomic::Ordering::Relaxed)
+            % self.remotes.len();
+        let (u, c) = &self.remotes[idx];
+        (u.as_str(), c)
+    }
+
+    fn refresh_nearest_read_remote(&self, force: bool) {
+        if self.remotes.len() <= 1 {
+            return;
+        }
+        if !force {
+            let Ok(mut guard) = self.last_rtt_probe.try_lock() else {
+                return;
+            };
+            if let Some(prev) = *guard {
+                if prev.elapsed() < Duration::from_secs(30) {
+                    return;
+                }
+            }
+            *guard = Some(Instant::now());
+        } else if let Ok(mut guard) = self.last_rtt_probe.lock() {
+            *guard = Some(Instant::now());
+        }
+        let mut probes = Vec::with_capacity(self.remotes.len());
+        for (idx, (base, client)) in self.remotes.iter().enumerate() {
+            let t0 = Instant::now();
+            let req = self.auth(
+                client
+                    .get(Self::url_for(base, "capabilities"))
+                    .timeout(Duration::from_secs(2)),
+            );
+            if let Ok(resp) = req.send() {
+                if resp.status().is_success() {
+                    let rtt = t0.elapsed();
+                    let applied = resp
+                        .json::<RemoteCapabilities>()
+                        .ok()
+                        .and_then(|c| c.applied_index);
+                    probes.push((idx, rtt, applied));
+                }
+            }
+        }
+        if let Some(best_idx) = select_best_peer_idx(&probes) {
+            let prev = self
+                .active_read_remote
+                .swap(best_idx, std::sync::atomic::Ordering::Relaxed);
+            if prev != best_idx || force {
+                let rtt_ms = probes
+                    .iter()
+                    .find(|(i, _, _)| *i == best_idx)
+                    .map(|(_, d, _)| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                tracing::info!(
+                    read_remote = %self.remotes[best_idx].0,
+                    rtt_ms = format!("{rtt_ms:.2}"),
+                    "Smart routing selected nearest up-to-date read peer"
+                );
+            }
+        }
+    }
+
+    fn send_read_with_retry<F>(&self, build: F) -> Result<Bytes, i32>
+    where
+        F: Fn(&str, &Client) -> reqwest::blocking::RequestBuilder,
+    {
+        self.refresh_nearest_read_remote(false);
+        let deadline = Instant::now() + self.retry_timeout;
+        let mut backoff = Duration::from_millis(100);
+        let total_remotes = self.remotes.len().max(1);
+        loop {
+            let idx = self
+                .active_read_remote
+                .load(std::sync::atomic::Ordering::Relaxed)
+                % total_remotes;
+            let (ref base, ref client) = self.remotes[idx];
+            let req = self.auth(build(base.as_str(), client));
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if (200..300).contains(&status) {
+                        if let Ok(bytes) = resp.bytes() {
+                            return Ok(bytes);
+                        }
+                    } else if status == 404 {
+                        return Err(libc::ENOENT);
+                    } else if status == 401 || status == 403 {
+                        return Err(libc::EACCES);
+                    } else if status == 503 && total_remotes > 1 {
+                        self.active_read_remote
+                            .store((idx + 1) % total_remotes, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Err(_) => {
+                    if total_remotes > 1 {
+                        self.active_read_remote
+                            .store((idx + 1) % total_remotes, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(libc::EIO);
+            }
+            std::thread::sleep(backoff.min(Duration::from_secs(2)));
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+    }
+
     fn remote_stat(&self, rel_path: &str) -> Result<RemoteStat, i32> {
-        let b = self.send_url_with_retry(libc::ENOTEMPTY, |base, c| {
+        let b = self.send_read_with_retry(|base, c| {
             c.get(Self::url_for(base, "stat"))
                 .query(&[("volume", self.volume.as_str()), ("path", rel_path)])
         })?;
@@ -536,7 +672,7 @@ impl RemotePosixFs {
     }
 
     fn remote_readdir(&self, rel_path: &str) -> Result<Vec<RemoteDirEntry>, i32> {
-        let b = self.send_url_with_retry(libc::ENOTEMPTY, |base, c| {
+        let b = self.send_read_with_retry(|base, c| {
             c.get(Self::url_for(base, "readdir"))
                 .query(&[("volume", self.volume.as_str()), ("path", rel_path)])
         })?;
@@ -625,7 +761,7 @@ impl RemotePosixFs {
         if self.read_cache.contains_key(&key) || self.in_flight_reads.contains_key(&key) {
             return;
         }
-        let (base, active_client) = self.active_endpoint();
+        let (base, active_client) = self.active_read_endpoint();
         let client = active_client.clone();
         let url = Self::url_for(base, "read");
         let volume = self.volume.clone();
@@ -702,14 +838,13 @@ impl RemotePosixFs {
     fn fetch_read_block_sync(&mut self, rel_path: &str, block_off: u64, len: usize) -> Result<Bytes, i32> {
         let off_s = block_off.to_string();
         let len_s = len.to_string();
-        let bytes = self.send_with_retry(|c| {
-            c.get(self.url("read"))
-                .query(&[
-                    ("volume", self.volume.as_str()),
-                    ("path", rel_path),
-                    ("offset", off_s.as_str()),
-                    ("length", len_s.as_str()),
-                ])
+        let bytes = self.send_read_with_retry(|base, c| {
+            c.get(Self::url_for(base, "read")).query(&[
+                ("volume", self.volume.as_str()),
+                ("path", rel_path),
+                ("offset", off_s.as_str()),
+                ("length", len_s.as_str()),
+            ])
         })?;
         if !bytes.is_empty() {
             self.cache_put(rel_path, block_off, bytes.clone());
@@ -1744,6 +1879,8 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
     let mut fs = RemotePosixFs {
         remotes,
         active_remote: std::sync::atomic::AtomicUsize::new(0),
+        active_read_remote: std::sync::atomic::AtomicUsize::new(0),
+        last_rtt_probe: std::sync::Mutex::new(None),
         cluster_mode: false,
         volume: opts.volume.clone(),
         token: opts.token,
@@ -1777,6 +1914,7 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
     fs.remote_stat("")
         .map_err(|_| io::Error::other("remote MeshFS volume unreachable or unauthorized"))?;
     fs.cluster_mode = fs.detect_cluster_mode();
+    fs.refresh_nearest_read_remote(true);
     if fs.cluster_mode {
         tracing::info!(volume = %opts.volume, "RemotePosixFs mounted in OpenRaft cluster CAS-delta mode");
     }

@@ -2,6 +2,12 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.16.0] — 2026-12-26
+
+### Added (P2P Smart Routing — Automatic RTT-Based Read Locality)
+- **Applied-index advertisement (`src/posix_server.rs`)**: `GET /api/v1/meshfs/posix/capabilities` now includes optional `applied_index` (`Option<u64>`) and `"smart_routing"` in `features` (100% additive, `v2.5.9` compatible).
+- **Lowest-RTT up-to-date read peer selection (`src/posix_fs.rs`)**: `select_best_peer_idx()` and `refresh_nearest_read_remote()` probe all configured remotes at mount time and every `30s`, routing `read`, `stat`, `readdir`, `prefetch`, and `read_remote_chunk` to the lowest-RTT peer whose `applied_index == max_applied` (e.g., local LAN node `< 1 ms` at home, datacenter peer in datacenter infra, automatic fallback if lagging or unreachable) while writes continue targeting the Leader/quorum.
+
 ## [2.15.4] — 2026-12-26
 
 ### Performance (`RemotePosixFs` Directory Listing — Eliminate N+1 `stat` Storm)
