@@ -1150,25 +1150,47 @@ impl SentinelEngine {
         path: &str,
         op: MetadataOp,
     ) -> SentinelVerdict {
+        self.inspect_metadata_op_for_principal(volume, path, op, &PrincipalContext::local_fuse())
+    }
+
+    /// Principal-aware metadata gate so quarantining one principal does not freeze
+    /// unrelated principals on the same volume (preserves per-principal isolation).
+    pub fn inspect_metadata_op_for_principal(
+        &self,
+        volume: &str,
+        path: &str,
+        op: MetadataOp,
+        principal: &PrincipalContext,
+    ) -> SentinelVerdict {
         let clean = Self::normalize_path(path);
         let now_secs = Utc::now().timestamp().max(0) as u64;
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let vol_state = self.volume_entry_mut(&mut guard, volume);
         vol_state.prune_windows(now_secs);
 
-        if vol_state.quarantine_active {
-            return vol_state.activate_quarantine(
-                vol_state.last_trigger.clone(),
-                vol_state
-                    .quarantine_reason
-                    .clone()
-                    .unwrap_or_else(|| "volume quarantine active".to_string()),
-            );
+        let is_quarantined = if principal.is_default_local() {
+            vol_state.quarantine_active
+        } else {
+            vol_state
+                .principals
+                .get(&principal.principal_id)
+                .is_some_and(|p| p.quarantine_active)
+        };
+        if is_quarantined {
+            let reason = vol_state
+                .principals
+                .get(&principal.principal_id)
+                .and_then(|p| p.quarantine_reason.clone())
+                .or_else(|| vol_state.quarantine_reason.clone())
+                .unwrap_or_else(|| "quarantine active".to_string());
+            let trigger = vol_state.last_trigger.clone();
+            return vol_state.activate_quarantine_for_principal(principal, trigger, reason);
         }
 
         // Check keyed canary tripwire on source or destination path
         if vol_state.canary_set.contains(&clean) {
-            return vol_state.activate_quarantine(
+            return vol_state.activate_quarantine_for_principal(
+                principal,
                 SentinelTrigger::CanaryTripped,
                 format!("keyed canary tripwire triggered on '{}' via {:?}", clean, op),
             );
@@ -1178,7 +1200,8 @@ impl SentinelEngine {
             MetadataOp::Rename { to } => {
                 let clean_to = Self::normalize_path(&to);
                 if vol_state.canary_set.contains(&clean_to) {
-                    return vol_state.activate_quarantine(
+                    return vol_state.activate_quarantine_for_principal(
+                        principal,
                         SentinelTrigger::CanaryTripped,
                         format!(
                             "keyed canary tripwire triggered via rename onto '{}'",
@@ -1187,7 +1210,8 @@ impl SentinelEngine {
                     );
                 }
                 if has_ransomware_extension(&clean_to) {
-                    return vol_state.activate_quarantine(
+                    return vol_state.activate_quarantine_for_principal(
+                        principal,
                         SentinelTrigger::RansomwareExtension,
                         format!(
                             "ransomware rename detected: '{}' -> '{}'",
@@ -1209,7 +1233,8 @@ impl SentinelEngine {
                     .map(|(_, p)| p.as_str())
                     .collect();
                 if distinct.len() >= MASS_ZERO_TRUNCATE_THRESHOLD {
-                    return vol_state.activate_quarantine(
+                    return vol_state.activate_quarantine_for_principal(
+                        principal,
                         SentinelTrigger::MassZeroTruncation,
                         format!(
                             "mass zero-byte truncation storm detected ({} files in {}s)",
@@ -1238,6 +1263,74 @@ impl SentinelEngine {
     ///   client behind an S3 gateway does not tarpit or quarantine unrelated principals.
     /// - Supports `copy_source_inode` lineage so atomic saves (`temp -> rename` or S3 `CopyObject`)
     ///   inherit the prior inode's entropy and format baseline.
+    /// Inspect a write at a specific byte offset. Continuation chunks (`offset > 0`)
+    /// ALWAYS enforce active quarantine, keyed canary tripwires, and rolling 24h
+    /// mutation budget, skipping ONLY byte-0 file magic / delta-entropy checks.
+    pub fn inspect_write_at_offset(
+        &self,
+        volume: &str,
+        path: &str,
+        new_bytes: &[u8],
+        principal: &PrincipalContext,
+        offset: u64,
+    ) -> SentinelVerdict {
+        if offset == 0 {
+            return self.inspect_write(volume, path, new_bytes, principal);
+        }
+        let clean = Self::normalize_path(path);
+        let now_secs = Utc::now().timestamp().max(0) as u64;
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let vol_state = self.volume_entry_mut(&mut guard, volume);
+        vol_state.prune_windows(now_secs);
+
+        let principal_already_quarantined = if principal.is_default_local() {
+            vol_state.quarantine_active
+        } else {
+            vol_state
+                .principals
+                .get(&principal.principal_id)
+                .is_some_and(|p| p.quarantine_active)
+        };
+        if principal_already_quarantined {
+            let reason = vol_state
+                .principals
+                .get(&principal.principal_id)
+                .and_then(|p| p.quarantine_reason.clone())
+                .or_else(|| vol_state.quarantine_reason.clone())
+                .unwrap_or_else(|| "volume quarantine active".to_string());
+            let trigger = vol_state.last_trigger.clone();
+            return vol_state.activate_quarantine_for_principal(principal, trigger, reason);
+        }
+        if vol_state.canary_set.contains(&clean) {
+            return vol_state.activate_quarantine_for_principal(
+                principal,
+                SentinelTrigger::CanaryTripped,
+                format!(
+                    "keyed canary tripwire triggered by principal '{}': unauthorized continuation write to '{}'",
+                    principal.principal_id, clean
+                ),
+            );
+        }
+        let projected_24h = vol_state
+            .rolling_24h_bytes
+            .saturating_add(new_bytes.len() as u64);
+        if projected_24h > vol_state.max_daily_mutation_bytes {
+            return vol_state.activate_quarantine_for_principal(
+                principal,
+                SentinelTrigger::MutationBudgetExceeded,
+                format!(
+                    "rolling 24h CoW mutation budget exceeded on volume '{}': {} > {} bytes",
+                    volume, projected_24h, vol_state.max_daily_mutation_bytes
+                ),
+            );
+        }
+        vol_state
+            .mutation_ledger
+            .push_back((now_secs, new_bytes.len() as u64));
+        vol_state.rolling_24h_bytes = projected_24h;
+        SentinelVerdict::Allow
+    }
+
     pub fn inspect_write(
         &self,
         volume: &str,
@@ -1896,5 +1989,98 @@ mod tests {
         let verdict_spoof =
             sentinel2.inspect_write("default", "finance/hijack.pdf", &opaque_blob, &spoof_ctx);
         assert!(matches!(verdict_spoof, SentinelVerdict::QuarantineFork { .. }));
+    }
+
+    #[test]
+    fn inspect_write_at_offset_enforces_quarantine_canary_and_budget_on_continuations() {
+        let sentinel = SentinelEngine::with_seed("v217-offset-test-seed");
+        sentinel.set_mutation_budget_bytes("vol", 1024);
+        let pctx = PrincipalContext {
+            principal_id: "user-1".to_string(),
+            device_id: "dev-1".to_string(),
+            session_id: "sess-1".to_string(),
+            source_ip: "10.0.0.5".to_string(),
+            copy_source_inode: None,
+        };
+
+        // 1. Continuation chunk (offset > 0) with high-entropy bytes is allowed within budget
+        //    (skips byte-0 magic check so legitimate multi-chunk JPEGs/MP4s succeed).
+        let random_chunk = make_high_entropy_bytes("jpeg-body-chunk", 512);
+        assert_eq!(
+            sentinel.inspect_write_at_offset("vol", "photo.jpg", &random_chunk, &pctx, 4 * 1024 * 1024),
+            SentinelVerdict::Allow
+        );
+
+        // 2. offset == 0 still enforces extension/magic mismatch.
+        let mismatch = sentinel.inspect_write_at_offset("vol", "fake.jpg", &random_chunk, &pctx, 0);
+        assert!(matches!(mismatch, SentinelVerdict::QuarantineFork { .. }));
+
+        // 3. Once quarantined, continuation chunk (offset > 0) is also blocked.
+        let blocked = sentinel.inspect_write_at_offset("vol", "other.bin", b"ok", &pctx, 128);
+        assert!(matches!(blocked, SentinelVerdict::QuarantineFork { .. }));
+
+        // 4. Keyed canary tripwire triggers even on offset > 0.
+        let sentinel_canary = SentinelEngine::with_seed("v217-canary-offset-seed");
+        let canaries = sentinel_canary.generate_canaries_for_dir("vol", "docs");
+        let canary_path = canaries[0].0.clone();
+        sentinel_canary.register_canaries("vol", &canaries);
+        let v_canary = sentinel_canary.inspect_write_at_offset(
+            "vol",
+            &canary_path,
+            b"tamper",
+            &PrincipalContext::local_fuse(),
+            64,
+        );
+        assert!(matches!(v_canary, SentinelVerdict::QuarantineFork { .. }));
+
+        // 5. Rolling 24h mutation budget is enforced on offset > 0.
+        let sentinel_budget = SentinelEngine::with_seed("v217-budget-offset-seed");
+        sentinel_budget.set_mutation_budget_bytes("vol", 100);
+        let v_ok = sentinel_budget.inspect_write_at_offset("vol", "big.bin", &[0u8; 60], &pctx, 4096);
+        assert_eq!(v_ok, SentinelVerdict::Allow);
+        let v_over = sentinel_budget.inspect_write_at_offset("vol", "big.bin", &[0u8; 60], &pctx, 8192);
+        assert!(matches!(v_over, SentinelVerdict::QuarantineFork { .. }));
+    }
+
+    #[test]
+    fn metadata_op_preserves_per_principal_isolation() {
+        let sentinel = SentinelEngine::with_seed("v217-meta-isolation-seed");
+        let attacker = PrincipalContext {
+            principal_id: "attacker".to_string(),
+            device_id: "d1".to_string(),
+            session_id: "s1".to_string(),
+            source_ip: "10.0.0.9".to_string(),
+            copy_source_inode: None,
+        };
+        let clean = PrincipalContext {
+            principal_id: "clean-user".to_string(),
+            device_id: "d2".to_string(),
+            session_id: "s2".to_string(),
+            source_ip: "10.0.0.10".to_string(),
+            copy_source_inode: None,
+        };
+
+        // Quarantine attacker via fake JPEG write.
+        let random_chunk = make_high_entropy_bytes("attacker-ransom", 512);
+        let qv = sentinel.inspect_write_at_offset("vol", "bad.jpg", &random_chunk, &attacker, 0);
+        assert!(matches!(qv, SentinelVerdict::QuarantineFork { .. }));
+
+        // Attacker metadata op is blocked.
+        let atk_meta = sentinel.inspect_metadata_op_for_principal(
+            "vol",
+            "doc.txt",
+            MetadataOp::Unlink,
+            &attacker,
+        );
+        assert!(matches!(atk_meta, SentinelVerdict::QuarantineFork { .. }));
+
+        // Clean principal metadata op on the same volume remains allowed.
+        let clean_meta = sentinel.inspect_metadata_op_for_principal(
+            "vol",
+            "doc.txt",
+            MetadataOp::Unlink,
+            &clean,
+        );
+        assert_eq!(clean_meta, SentinelVerdict::Allow);
     }
 }

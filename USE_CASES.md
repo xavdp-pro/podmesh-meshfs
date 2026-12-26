@@ -1,4 +1,4 @@
-# MeshFS Architecture & Operational Use Cases (v2.15.1)
+# MeshFS Architecture & Operational Use Cases (v2.17.0)
 
 > **Document Classification**: Public Engineering Specification  
 > **Status**: Verified & Qualified on Physical Iron (Shaper OS Rule 38 & Rule 0G)  
@@ -178,13 +178,12 @@ Expose a hierarchical POSIX share backed by an odd-node OpenRaft quorum (`3+` no
 - **Real-world 1,232-file (`8.42 GiB`) media transfer & read-back verification**: `not identical 0` (`100%` bit-exact).
 - **Directory listing (`v2.15.4` `attr_cache`)**: `ls -l` on `875` entries dropped from `> 16 s` (N+1 `stat` storm) to **`0.511 s` cold / `0.159 s` warm**.
 
-#### P2P Smart Routing — Proximity for Velocity (`v2.16.0`)
-In multi-site clusters combining **local LAN nodes** and **remote datacenter nodes**, clients should never detour reads across a WAN link when an up-to-date local peer sits on the same LAN — and datacenter clients should stay inside datacenter latency.
+#### P2P Smart Routing — Best-Effort Proximity for Velocity (`v2.17.0`)
+In multi-site clusters combining **local LAN nodes** and **remote datacenter nodes**, clients can avoid detouring reads across a WAN link when a nearby peer is caught up.
 - **Automatic RTT election**: At mount time and every `30 s`, `RemotePosixFs` probes `GET /api/v1/meshfs/posix/capabilities` on every configured peer and measures actual RTT alongside `applied_index`.
-- **Anti-stale read safety**: Only peers with `applied_index >= max_applied` are eligible; among them, the **lowest-RTT peer** is selected for all reads (`read`, `stat`, `readdir`, `prefetch`, `read_remote_chunk`). If that peer drops or lags, reads automatically fall back to the next up-to-date peer.
-- **Separated write path**: Mutations (`cas/chunk`, `commit-delta`, `delete`) continue targeting the **Leader / quorum** (RPO = `0`).
-- **Measured live switch**: When a local LAN node came online and caught up, a workstation client automatically switched from the remote datacenter peer (`48.06 ms` RTT) to the local LAN peer (`12.19 ms` RTT — **`4×` lower latency**) with zero restart or manual reconfiguration.
-- **Single portable client config**: Moving a laptop between home LAN, office, and cellular VPN requires zero config edits — pass all peer URLs once via `--remote url1,url2,url3`.
+- **Sampled freshness preference**: Only peers with `applied_index >= max_applied` (best-effort sampled every `30 s`, not a linearizable read barrier) are preferred for reads (`read`, `stat`, `readdir`, `prefetch`, `read_remote_chunk`). If that peer drops, reads fail over to the next peer.
+- **Separated write path**: Mutations (`cas/chunk`, `commit-delta`, `delete`) target the **Leader / quorum** (quorum-replicated writes).
+- **Single portable client config**: Moving a laptop between home LAN, office, and cellular VPN requires zero config edits — pass all peer URLs once via `--remote url1,url2,url3` over an encrypted overlay (WireGuard) or pinned TLS 1.3.
 
 ---
 

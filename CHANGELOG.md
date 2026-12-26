@@ -2,6 +2,25 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.17.0] — 2026-12-26
+
+### Fixed (`GPT-6.3 Astra` Counter-Review Remediation)
+- **P0-1 — Nonzero `truncate()` preserves surviving prefix (`src/posix_fs.rs`)**: Replaced `truncated: bool` with `surviving_base_size: u64` in `ClusterFileState` so shrinking a file never zero-fills retained chunks and subsequent extends never resurrect discarded tail bytes.
+- **P0-2 — Conditional source delete on cluster `rename()` (`src/posix_fs.rs`)**: Passes `expected_digest` to `cluster_delete_file()` so a concurrent write on the source file cannot be silently deleted.
+- **P0-3 — Binary chunk pull endpoint (`src/server.rs`)**: Added authenticated `GET /internal/chunk-bin/:hash` to complement `PUT /internal/chunk-bin/:hash` for out-of-band follower recovery.
+- **P0-4 — Closed Sentinel continuation-chunk bypass (`src/sentinel.rs`, `src/server.rs`)**: Added `SentinelEngine::inspect_write_at_offset()`; chunks with `offset > 0` now **always** enforce active quarantine, keyed canary tripwires, and rolling 24h mutation budget, skipping only byte-0 magic-header / delta-entropy checks.
+- **P1 — Fail-closed capability negotiation & `ENOENT` fallback (`src/posix_fs.rs`)**: `detect_cluster_mode()` now fails closed on multi-remote mounts if `/posix/capabilities` is unreachable or malformed; `getattr()` falls back only for uncommitted `cf.dirty` files on both `Ok(!exists)` and `Err(ENOENT)`.
+- **P2 — Docs alignment (`USE_CASES.md`, `AI_INSTALL_AND_CONFIG.md`, `README.md`)**: Aligned version headers to `v2.17.0`, qualified Smart Routing / replication guarantees honestly, and noted encrypted overlay requirement for HTTP multi-remote configs.
+
+### Fixed (`Claude Opus 5.6` Closing Counter-Review Remediation)
+- **P0-A — Linearizable source stat on cluster `rename()` (`src/posix_server.rs`, `src/posix_fs.rs`)**: Added `?linearizable=true` on `GET /api/v1/meshfs/posix/stat` backed by `raft.ensure_linearizable()`; `rename()` commits dirty local state *first*, queries `remote_stat_linearizable(&from)` (rotating to the leader on `503`), and pins reads to `st.digest` so lagging followers can never overwrite `dst` with stale/empty content.
+- **P0-B / P1-1 / P1-2 — Digest-pinned reads with capability advertisement (`src/posix_server.rs`, `src/posix_fs.rs`)**: Added `expected_digest` pinning on `GET /api/v1/meshfs/posix/read` (returning `409 Conflict` on mismatch and bypassing staging), exact length validation in `read_remote_chunk()` (never zero-padding short reads), bounded retry/rotation on `409`/`404` for replication lag, and advertised `"expected_digest_pin"` and `"linearizable_stat"` in `/posix/capabilities`. **Upgrade servers before clients.**
+- **P0-3 — Follower chunk pull recovery in `apply()` (`src/cluster.rs`)**: Added `PeerChunkFetcher` (3 retry passes, `spawn_blocking` write) pulling missing `Action::StageChunkRef` chunks via `GET /internal/chunk-bin/:hash` with size + BLAKE3 verification before taking the state mutex.
+- **P1-4 — Zero-clone dirty read overlay (`src/posix_fs.rs`)**: `read()` overlays uncommitted `dirty_chunks` / `surviving_base_size` directly without cloning the entire `BTreeMap`.
+- **P1-5 — Principal-aware Sentinel metadata gates (`src/sentinel.rs`, `src/server.rs`)**: Added `inspect_metadata_op_for_principal()` so `commit_delta_handler` and `delete_file_handler` enforce canary/ransomware/quarantine checks without breaking per-principal isolation. Note: continuation chunks (`offset > 0`) now count toward the rolling 24h mutation budget (`MESHFS_SENTINEL_MAX_DAILY_GB`, default `5 GiB`).
+- **P2 — Non-blocking `raft_chunk_bin_get` (`src/server.rs`)**: Moved synchronous `chunk_store.read_chunk()` to `tokio::task::spawn_blocking`.
+- **Tests**: Added unit tests for `inspect_write_at_offset`, `inspect_metadata_op_for_principal`, `apply_cluster_truncate`, and `select_best_peer_idx`.
+
 ## [2.16.0] — 2026-12-26
 
 ### Added (P2P Smart Routing — Automatic RTT-Based Read Locality)

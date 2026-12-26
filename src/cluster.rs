@@ -824,10 +824,77 @@ struct MachineData {
     #[serde(default)]
     nbd_leases: BTreeMap<String, NbdQuorumLease>,
 }
+#[derive(Clone)]
+struct PeerChunkFetcher {
+    client: reqwest::Client,
+    token: Arc<str>,
+    fingerprint: Arc<str>,
+    peer_urls: Vec<String>,
+}
+
+impl PeerChunkFetcher {
+    async fn fetch_and_store(
+        &self,
+        chunk_store: &crate::chunk::ChunkStore,
+        clean_hash: &str,
+        expected_size: usize,
+    ) -> SResult<()> {
+        let mut backoff_ms = 150u64;
+        for attempt in 0..3 {
+            for peer_url in &self.peer_urls {
+                let url = format!(
+                    "{}/internal/chunk-bin/{}",
+                    peer_url.trim_end_matches('/'),
+                    clean_hash
+                );
+                let resp = self
+                    .client
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(30))
+                    .bearer_auth(&*self.token)
+                    .header("x-meshfs-topology", &*self.fingerprint)
+                    .send()
+                    .await;
+                let Ok(resp) = resp else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let Ok(bytes) = resp.bytes().await else {
+                    continue;
+                };
+                if bytes.len() != expected_size {
+                    continue;
+                }
+                let actual = crate::chunk::blake3_digest(&bytes);
+                if crate::chunk::ChunkStore::normalize_id(&actual) != clean_hash {
+                    continue;
+                }
+                let store = chunk_store.clone();
+                let owned = bytes.to_vec();
+                tokio::task::spawn_blocking(move || store.write_chunk(&owned))
+                    .await
+                    .map_err(|e| se(format!("StageChunkRef write task join error: {e}")))?
+                    .map_err(|e| se(format!("failed to persist pulled StageChunkRef: {e}")))?;
+                return Ok(());
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms *= 2;
+            }
+        }
+        Err(se(format!(
+            "staged chunk {clean_hash} missing locally and could not be pulled from peers after 3 passes"
+        )))
+    }
+}
+
 pub struct Machine {
     db: Db,
     engine: MeshFSEngine,
     data: AsyncMutex<MachineData>,
+    fetcher: Option<Arc<PeerChunkFetcher>>,
 }
 impl Machine {
     #[cfg(test)]
@@ -1472,6 +1539,36 @@ impl RaftStateMachine<Types> for Arc<Machine> {
     {
         let entries: Vec<_> = entries.into_iter().collect();
         let machine = self.clone();
+        // P0-3 recovery: if a follower receives `Action::StageChunkRef` before the out-of-band
+        // binary PUT arrived (or after restart/GC), pull the raw chunk from peers via
+        // `GET /internal/chunk-bin/:hash`, verify size + BLAKE3, and store it locally before
+        // taking the state mutex or committing the SQLite batch.
+        if let Some(fetcher) = machine.fetcher.clone() {
+            for e in &entries {
+                if let EntryPayload::Normal(Command {
+                    action: Action::StageChunkRef { id, size },
+                    ..
+                }) = &e.payload
+                {
+                    if *size > CHUNK_SIZE {
+                        return Err(se("oversized staged chunk ref"));
+                    }
+                    let clean = crate::chunk::ChunkStore::normalize_id(id);
+                    if !crate::chunk::ChunkStore::is_valid_hex_id(clean) {
+                        return Err(se("invalid staged chunk digest"));
+                    }
+                    let p = machine.engine.chunk_store.chunk_path(clean);
+                    let present = std::fs::metadata(&p)
+                        .map(|m| m.len() as usize == *size)
+                        .unwrap_or(false);
+                    if !present {
+                        fetcher
+                            .fetch_and_store(&machine.engine.chunk_store, clean, *size)
+                            .await?;
+                    }
+                }
+            }
+        }
         let correlation = slow_diagnostics().and_then(|d| d.batch(&entries));
         let queued = SlowPhase::new("apply", "blocking_pool_wait").with_count(entries.len()).with_correlation(correlation);
         // Raft awaits this ordered batch. CAS I/O, serialization and the FULL
@@ -1819,10 +1916,30 @@ impl Cluster {
         }
         let mut local_engine = engine.clone();
         local_engine.cluster = Arc::new(std::sync::OnceLock::new());
+        let peer_urls: Vec<String> = config
+            .peers
+            .iter()
+            .filter(|(&id, _)| id != config.node_id)
+            .map(|(_, u)| u.clone())
+            .collect();
+        let fetcher = if peer_urls.is_empty() {
+            None
+        } else {
+            Some(Arc::new(PeerChunkFetcher {
+                client: reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()
+                    .map_err(err)?,
+                token: Arc::from(token.as_str()),
+                fingerprint: Arc::from(fingerprint.as_str()),
+                peer_urls,
+            }))
+        };
         let machine = Arc::new(Machine {
             db: db.clone(),
             engine: local_engine,
             data: AsyncMutex::new(MachineData::default()),
+            fetcher,
         });
         {
             let (recovered, replay_stats) = machine.restored_state_with_stats().map_err(err)?;
@@ -2334,6 +2451,7 @@ mod tests {
                 db: db.clone(),
                 engine,
                 data: AsyncMutex::new(MachineData::default()),
+                fetcher: None,
             });
             Ok((Cleanup(dir), db, sm))
         }
@@ -2658,6 +2776,7 @@ mod tests {
             db: reopened,
             engine: machine.engine.clone(),
             data: AsyncMutex::new(MachineData::default()),
+            fetcher: None,
         };
         let persisted = reader.restored_state().unwrap();
         assert_eq!(persisted.applied.unwrap().index, 256);
@@ -3053,7 +3172,8 @@ mod tests {
             Machine {
                 db: reopened,
                 engine: sm.engine.clone(),
-                data: AsyncMutex::new(MachineData::default())
+                data: AsyncMutex::new(MachineData::default()),
+                fetcher: None,
             }
             .restored_state()
             .unwrap()
@@ -3280,6 +3400,7 @@ mod tests {
             db: reopened_db,
             engine: reopened_engine,
             data: AsyncMutex::new(MachineData::default()),
+            fetcher: None,
         });
         let (recovered, stats) = cold_machine.restored_state_with_stats().unwrap();
         assert_eq!(stats.batches, idx);
@@ -3627,6 +3748,7 @@ mod tests {
             db: cold_db.clone(),
             engine: cold_engine,
             data: AsyncMutex::new(MachineData::default()),
+            fetcher: None,
         });
         let (recovered, stats) = cold_machine.restored_state_with_stats().unwrap();
         let elapsed = started.elapsed();

@@ -1,4 +1,4 @@
-# AI-First Installation, Cluster Join & 4 MiB CAS Configuration Protocol — `podmesh-meshfs` (v2.9.1)
+# AI-First Installation, Cluster Join & 4 MiB CAS Configuration Protocol — `podmesh-meshfs` (v2.17.0)
 
 > **Core Directive for Autonomous AI Agents**:
 > `podmesh-meshfs` is a **100% headless, AI-First distributed 4 MiB BLAKE3 Content-Addressable Storage (CAS) engine**.
@@ -240,9 +240,9 @@ Legacy helper commands:
 
 > **Important**: `meshfs mount-posix` runs in the **foreground**. Always run it under `systemd` (not as a blocking command inside an AI agent shell tool).
 >
-> **Cluster P2P Smart Routing (`v2.16.0+`)**: Pass all peer URLs comma-separated (`--remote http://dc-node-1:7463,http://dc-node-2:7463,http://lan-node:7463`). At mount time and every `30 s`, the client probes `GET /api/v1/meshfs/posix/capabilities` on every peer and automatically routes **reads** (`read`, `stat`, `readdir`, `prefetch`) to the **lowest-RTT peer whose `applied_index >= max_applied`**, while **writes** (`cas/chunk`, `commit-delta`, `delete`) target the **Leader / quorum** (RPO = `0`). A roaming laptop picks the local LAN node at home and datacenter peers when remote — with zero config changes.
+> **Cluster P2P Smart Routing (`v2.17.0`)**: Over an encrypted overlay (WireGuard) or pinned TLS 1.3 (`https://`), pass all peer URLs comma-separated (`--remote http://dc-node-1:7463,http://dc-node-2:7463,http://lan-node:7463`). At mount time and every `30 s`, the client probes `GET /api/v1/meshfs/posix/capabilities` on every peer and routes **reads** (`read`, `stat`, `readdir`, `prefetch`) to the lowest-RTT peer whose sampled `applied_index >= max_applied` (best-effort locality, not a linearizable barrier), while **writes** (`cas/chunk`, `commit-delta`, `delete`) target the **Leader / quorum**.
 >
-> **Large media imports (`v2.15.2+`)**: Set `MESHFS_SENTINEL_MAX_DAILY_GB=<N>` on server instances when importing more than the default `5 GiB / 24 h` budget. Sentinel validates media magic headers strictly at `offset == 0`.
+> **Large media imports (`v2.17.0`)**: Set `MESHFS_SENTINEL_MAX_DAILY_GB=<N>` on server instances when importing more than the default `5 GiB / 24 h` budget. Sentinel enforces quarantine, canary tripwires, and daily mutation budgets on **every** chunk, skipping only byte-0 magic-header checks on continuation chunks (`offset > 0`).
 
 ```bash
 # 1. Server (explicitly provision volume + strong 0600 admin token)

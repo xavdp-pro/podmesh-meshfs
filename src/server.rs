@@ -154,7 +154,8 @@ pub fn create_router(engine: MeshFSEngine) -> Router {
         .route("/internal/chunk", post(raft_chunk))
         .route(
             "/internal/chunk-bin/:hash",
-            axum::routing::put(raft_chunk_bin_put)
+            axum::routing::get(raft_chunk_bin_get)
+                .put(raft_chunk_bin_put)
                 .layer(DefaultBodyLimit::max(crate::chunk::CHUNK_SIZE)),
         )
         .route("/internal/nbd_leases", post(raft_nbd_leases))
@@ -1464,6 +1465,41 @@ async fn raft_chunk(
     Json(c.local_chunk(&id)).into_response()
 }
 
+async fn raft_chunk_bin_get(
+    State(e): State<MeshFSEngine>,
+    h: HeaderMap,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+) -> Response {
+    let _c = match internal_cluster(&e, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let clean = crate::chunk::ChunkStore::normalize_id(&hash);
+    if !crate::chunk::ChunkStore::is_valid_hex_id(clean) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "invalid chunk digest"})),
+        )
+            .into_response();
+    }
+    let store = e.chunk_store.clone();
+    let hash_owned = clean.to_string();
+    let res = tokio::task::spawn_blocking(move || store.read_chunk(&hash_owned)).await;
+    match res {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Ok(Err(err)) => unavailable(err),
+        Err(err) => unavailable(std::io::Error::other(err.to_string())),
+    }
+}
+
 async fn raft_chunk_bin_put(
     State(e): State<MeshFSEngine>,
     h: HeaderMap,
@@ -2218,37 +2254,39 @@ async fn cas_put_chunk_handler(
             )
                 .into_response();
         }
-        // Sentinel inspection on incoming chunk. Only inspect magic headers at byte offset 0;
-        // continuation chunks (> 4 MiB media files) naturally contain high-entropy mid-stream data.
-        let is_continuation = q.offset.unwrap_or(0) > 0;
-        if !is_continuation {
-            let pctx = crate::sentinel::PrincipalContext {
-                principal_id: pid.to_string(),
-                device_id: "offline-sync".to_string(),
-                session_id: "offline-delta".to_string(),
-                source_ip: "127.0.0.1".to_string(),
-                copy_source_inode: None,
-            };
-            let verdict = engine
-                .sentinel
-                .inspect_write(&q.volume, &q.path, &bytes, &pctx);
-            if let crate::sentinel::SentinelVerdict::QuarantineFork {
-                branch_volume,
-                reason,
-                ..
-            } = verdict
-            {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "ok": false,
-                        "error": "QuarantinedBySentinel",
-                        "quarantine_volume": branch_volume,
-                        "reason": reason,
-                    })),
-                )
-                    .into_response();
-            }
+        // Sentinel inspection on every incoming chunk. Continuation chunks (`offset > 0`)
+        // still enforce active quarantine, canary tripwires, and rolling 24h mutation budget,
+        // skipping only byte-0 magic-header / delta-entropy checks.
+        let pctx = crate::sentinel::PrincipalContext {
+            principal_id: pid.to_string(),
+            device_id: "offline-sync".to_string(),
+            session_id: "offline-delta".to_string(),
+            source_ip: "127.0.0.1".to_string(),
+            copy_source_inode: None,
+        };
+        let verdict = engine.sentinel.inspect_write_at_offset(
+            &q.volume,
+            &q.path,
+            &bytes,
+            &pctx,
+            q.offset.unwrap_or(0),
+        );
+        if let crate::sentinel::SentinelVerdict::QuarantineFork {
+            branch_volume,
+            reason,
+            ..
+        } = verdict
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "QuarantinedBySentinel",
+                    "quarantine_volume": branch_volume,
+                    "reason": reason,
+                })),
+            )
+                .into_response();
         }
     }
     if bytes.len() > crate::chunk::CHUNK_SIZE {
@@ -2334,6 +2372,52 @@ async fn commit_delta_handler(
         )
             .into_response();
     }
+    let meta_pctx = crate::sentinel::PrincipalContext {
+        principal_id: pid.to_string(),
+        device_id: "offline-sync".to_string(),
+        session_id: "offline-delta".to_string(),
+        source_ip: "127.0.0.1".to_string(),
+        copy_source_inode: None,
+    };
+    let sentinel_meta = engine.sentinel.inspect_metadata_op_for_principal(
+        &req.volume,
+        &req.path,
+        if req.size == 0 && matches!(write_op, crate::iam::AccessOp::Overwrite) {
+            crate::sentinel::MetadataOp::ZeroTruncate
+        } else {
+            // Check quarantine and canary tripwires without triggering ZeroTruncate storm on new empty files.
+            crate::sentinel::MetadataOp::Unlink
+        },
+        &meta_pctx,
+    );
+    if let crate::sentinel::SentinelVerdict::QuarantineFork {
+        branch_volume,
+        reason,
+        ..
+    } = sentinel_meta
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "QuarantinedBySentinel",
+                "quarantine_volume": branch_volume,
+                "reason": reason,
+            })),
+        )
+            .into_response();
+    }
+    if crate::sentinel::has_ransomware_extension(&req.path) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "QuarantinedBySentinel",
+                "reason": format!("ransomware extension detected on '{}'", req.path),
+            })),
+        )
+            .into_response();
+    }
     match engine
         .commit_delta_file(
             &req.volume,
@@ -2389,6 +2473,34 @@ async fn delete_file_handler(
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"ok": false, "error": "AccessDenied", "reason": dec.reason})),
+        )
+            .into_response();
+    }
+    let meta_pctx = crate::sentinel::PrincipalContext {
+        principal_id: pid.to_string(),
+        device_id: "offline-sync".to_string(),
+        session_id: "offline-delta".to_string(),
+        source_ip: "127.0.0.1".to_string(),
+        copy_source_inode: None,
+    };
+    if let crate::sentinel::SentinelVerdict::QuarantineFork {
+        branch_volume,
+        reason,
+        ..
+    } = engine.sentinel.inspect_metadata_op_for_principal(
+        &req.volume,
+        &req.path,
+        crate::sentinel::MetadataOp::Unlink,
+        &meta_pctx,
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "QuarantinedBySentinel",
+                "quarantine_volume": branch_volume,
+                "reason": reason,
+            })),
         )
             .into_response();
     }

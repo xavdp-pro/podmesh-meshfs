@@ -562,6 +562,8 @@ pub struct PosixPathQuery {
     pub volume: String,
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub linearizable: bool,
 }
 
 #[derive(Deserialize)]
@@ -572,6 +574,8 @@ pub struct PosixReadQuery {
     pub offset: u64,
     #[serde(default = "default_read_len")]
     pub length: usize,
+    #[serde(default)]
+    pub expected_digest: Option<String>,
 }
 fn default_read_len() -> usize {
     4 * 1024 * 1024
@@ -645,17 +649,46 @@ pub async fn posix_stat_handler(
         return Json(json!({"exists": true, "kind": "dir", "size": 0, "mtime": 0})).into_response();
     }
 
-    // Active staging file takes precedence over committed CAS inode.
+    if q.linearizable {
+        if let Some(cluster) = engine.cluster.get() {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                cluster.raft.ensure_linearizable(),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "linearizable_stat_unavailable", "detail": e.to_string()})),
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "linearizable_stat_timeout"})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    // Active staging file takes precedence over committed CAS inode (unless caller requested linearizable Raft state).
     let spath = staging_file_path(&engine, &q.volume, &rel);
-    if let Ok(meta) = fs::metadata(&spath) {
-        return Json(json!({
-            "exists": true,
-            "kind": "file",
-            "size": meta.len(),
-            "mtime": file_mtime_secs(&meta),
-            "staged": true
-        }))
-        .into_response();
+    if !q.linearizable {
+        if let Ok(meta) = fs::metadata(&spath) {
+            return Json(json!({
+                "exists": true,
+                "kind": "file",
+                "size": meta.len(),
+                "mtime": file_mtime_secs(&meta),
+                "staged": true
+            }))
+            .into_response();
+        }
     }
 
     let state = engine.state.read().await;
@@ -957,9 +990,15 @@ pub async fn posix_read_handler(
     let capped_len = q.length.min(16 * 1024 * 1024);
 
     // Fast-path: read directly from active server-side staging file if present.
+    // Skip when caller requests a digest-pinned committed read so staging never masks a version mismatch.
     // Loop until `to_read` or EOF (never treat a short read as EOF), and fall back to CAS on NotFound TOCTOU.
+    let expected_digest = q
+        .expected_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let spath = staging_file_path(&engine, &q.volume, &rel);
-    if spath.exists() {
+    if expected_digest.is_none() && spath.exists() {
         let res = tokio::task::spawn_blocking(move || -> io::Result<Option<Vec<u8>>> {
             let mut f = match File::open(&spath) {
                 Ok(f) => f,
@@ -1010,6 +1049,19 @@ pub async fn posix_read_handler(
     let Some(inode) = inode_opt else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(exp) = expected_digest {
+        if inode.digest != exp {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "expected_digest_mismatch",
+                    "expected": exp,
+                    "actual": inode.digest,
+                })),
+            )
+                .into_response();
+        }
+    }
     let eng = engine.clone();
     let res = tokio::task::spawn_blocking(move || read_cas_range(&eng, &inode, q.offset, capped_len))
         .await;
@@ -1555,6 +1607,8 @@ pub async fn posix_capabilities_handler(
         "offline_dir_marker",
         "cluster_cas_delta",
         "smart_routing",
+        "expected_digest_pin",
+        "linearizable_stat",
     ];
     if std::env::var("MESHFS_CLUSTER_BINARY_CHUNKS")
         .map(|v| v == "true" || v == "1")
