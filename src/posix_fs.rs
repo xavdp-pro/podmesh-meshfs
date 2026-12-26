@@ -23,8 +23,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const ATTR_TTL: Duration = Duration::from_secs(1);
-const ENTRY_TTL: Duration = Duration::from_secs(1);
+const ATTR_TTL: Duration = Duration::from_secs(5);
+const ENTRY_TTL: Duration = Duration::from_secs(5);
+const ATTR_CACHE_MAX_ENTRIES: usize = 8192;
 const READ_PREFETCH_DEPTH: usize = 3;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -67,9 +68,9 @@ struct RemoteDirEntry {
     name: String,
     kind: String,
     #[serde(default)]
-    _size: u64,
+    size: u64,
     #[serde(default)]
-    _mtime: u64,
+    mtime: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +148,8 @@ pub struct RemotePosixFs {
     next_fh: u64,
     /// Client-side dirty chunk buffers used in OpenRaft cluster mode.
     cluster_files: HashMap<u64, ClusterFileState>,
+    /// Short-lived bounded metadata cache populated by `readdir` to eliminate N+1 `stat` storms.
+    attr_cache: HashMap<String, (Instant, RemoteStat)>,
 }
 
 impl RemotePosixFs {
@@ -170,6 +173,7 @@ impl RemotePosixFs {
     }
 
     fn invalidate_cache_for(&mut self, rel_path: &str) {
+        self.attr_cache.remove(rel_path);
         if self.read_cache.is_empty() && self.in_flight_reads.is_empty() {
             return;
         }
@@ -501,6 +505,28 @@ impl RemotePosixFs {
         }
     }
 
+    fn attr_cache_put(&mut self, rel_path: &str, st: RemoteStat) {
+        if self.attr_cache.len() >= ATTR_CACHE_MAX_ENTRIES {
+            let now = Instant::now();
+            self.attr_cache
+                .retain(|_, (ts, _)| now.duration_since(*ts) < ATTR_TTL);
+            if self.attr_cache.len() >= ATTR_CACHE_MAX_ENTRIES {
+                self.attr_cache.clear();
+            }
+        }
+        self.attr_cache
+            .insert(rel_path.to_string(), (Instant::now(), st));
+    }
+
+    fn attr_cache_get(&self, rel_path: &str) -> Option<RemoteStat> {
+        let (ts, st) = self.attr_cache.get(rel_path)?;
+        if ts.elapsed() < ATTR_TTL {
+            Some(st.clone())
+        } else {
+            None
+        }
+    }
+
     fn remote_stat(&self, rel_path: &str) -> Result<RemoteStat, i32> {
         let b = self.send_url_with_retry(libc::ENOTEMPTY, |base, c| {
             c.get(Self::url_for(base, "stat"))
@@ -714,12 +740,27 @@ impl Filesystem for RemotePosixFs {
             return;
         };
         let rel = Self::join_path(&parent_path, name_str);
-        match self.remote_stat(&rel) {
+        let cached = self.attr_cache_get(&rel);
+        let res = match cached {
+            Some(st) => Ok(st),
+            None => self.remote_stat(&rel).map(|st| {
+                if st.exists {
+                    self.attr_cache_put(&rel, st.clone());
+                }
+                st
+            }),
+        };
+        match res {
             Ok(st) if st.exists => {
                 let ino = self.alloc_ino(&rel);
                 let mut size = st.size;
                 if let Some(wb) = self.write_bufs.get(&ino) {
                     size = size.max(wb.offset + wb.data.len() as u64);
+                }
+                if let Some(cf) = self.cluster_files.get(&ino) {
+                    if cf.dirty {
+                        size = cf.size;
+                    }
                 }
                 let attr = self.make_attr(ino, st.kind == "dir", size, st.mtime);
                 reply.entry(&ENTRY_TTL, &attr, 0);
@@ -738,7 +779,17 @@ impl Filesystem for RemotePosixFs {
             reply.error(libc::ENOENT);
             return;
         };
-        match self.remote_stat(&rel) {
+        let cached = self.attr_cache_get(&rel);
+        let res = match cached {
+            Some(st) => Ok(st),
+            None => self.remote_stat(&rel).map(|st| {
+                if st.exists {
+                    self.attr_cache_put(&rel, st.clone());
+                }
+                st
+            }),
+        };
+        match res {
             Ok(st) if st.exists => {
                 let mut size = st.size;
                 if let Some(wb) = self.write_bufs.get(&ino) {
@@ -883,6 +934,16 @@ impl Filesystem for RemotePosixFs {
         for item in list {
             let child_rel = Self::join_path(&rel, &item.name);
             let child_ino = self.alloc_ino(&child_rel);
+            self.attr_cache_put(
+                &child_rel,
+                RemoteStat {
+                    exists: true,
+                    kind: item.kind.clone(),
+                    size: item.size,
+                    mtime: item.mtime,
+                    digest: String::new(),
+                },
+            );
             let kind = if item.kind == "dir" {
                 FileType::Directory
             } else {
@@ -1709,6 +1770,7 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         open_handles: HashMap::new(),
         next_fh: 1,
         cluster_files: HashMap::new(),
+        attr_cache: HashMap::new(),
     };
 
     // Fail closed if the remote volume is unreachable before mounting.

@@ -2,6 +2,12 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.15.4] — 2026-12-26
+
+### Performance (`RemotePosixFs` Directory Listing — Eliminate N+1 `stat` Storm)
+- **Bounded `attr_cache` populated by `readdir` (`src/posix_fs.rs`)**: `RemoteDirEntry` previously ignored `size` and `mtime` (`_size`/`_mtime`), causing `ls -l` and desktop file managers to issue one HTTP `GET /posix/stat` per entry. `readdir()` now populates a bounded 5s TTL `attr_cache` (max `8 192` entries) served directly by `lookup()` and `getattr()`, turning `1 000+` round-trips into a single `readdir` call.
+- **Increased `ATTR_TTL` / `ENTRY_TTL`** from `1s` → `5s` (explicitly invalidated on `write`, `create`, `unlink`, `rename`, `mkdir`, `rmdir`, and `invalidate_cache_for()`).
+
 ## [2.15.3] — 2026-12-26
 
 ### Fixed
