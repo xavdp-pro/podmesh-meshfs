@@ -751,7 +751,13 @@ impl Filesystem for RemotePosixFs {
                 }
                 reply.attr(&ATTR_TTL, &self.make_attr(ino, st.kind == "dir", size, st.mtime));
             }
-            Ok(_) => reply.error(libc::ENOENT),
+            Ok(_) => {
+                if let Some(cf) = self.cluster_files.get(&ino) {
+                    reply.attr(&ATTR_TTL, &self.make_attr(ino, false, cf.size, 0));
+                } else {
+                    reply.error(libc::ENOENT);
+                }
+            }
             Err(e) => reply.error(e),
         }
     }
@@ -1324,7 +1330,13 @@ impl Filesystem for RemotePosixFs {
             Ok(st) if st.exists => {
                 reply.attr(&ATTR_TTL, &self.make_attr(ino, st.kind == "dir", st.size, st.mtime));
             }
-            Ok(_) => reply.error(libc::ENOENT),
+            Ok(_) => {
+                if let Some(cf) = self.cluster_files.get(&ino) {
+                    reply.attr(&ATTR_TTL, &self.make_attr(ino, false, cf.size, 0));
+                } else {
+                    reply.error(libc::ENOENT);
+                }
+            }
             Err(e) => reply.error(e),
         }
     }

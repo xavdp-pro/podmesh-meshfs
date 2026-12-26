@@ -2,6 +2,11 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.15.3] — 2026-12-26
+
+### Fixed
+- **Avoid spurious `ENOENT` on open cluster-mode files during follower replication lag (`src/posix_fs.rs`)**: `getattr()` and `setattr()` now fall back to the active in-memory `ClusterFileState` size if `remote_stat()` briefly reports `ENOENT` right after `create()`/`write()` during parallel copies.
+
 ## [2.15.2] — 2026-12-26
 
 ### Fixed (Sentinel False Positive on Real > 4 MiB Media Files + Configurable Daily Budget)
