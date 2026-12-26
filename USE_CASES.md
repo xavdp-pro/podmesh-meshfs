@@ -172,9 +172,19 @@ Expose a hierarchical POSIX share backed by an odd-node OpenRaft quorum (`3+` no
 4. **Multi-remote client failover (`v2.13.0+`)**: Pass comma-separated `--remote url1,url2,url3` (and matching `--tls-pin` entries). Place low-latency datacenter nodes first when clients sit behind lossy home/WAN links.
 5. **Bounded snapshot memory (`v2.15.1`)**: Incoming and outgoing `install_snapshot` RPCs are serialized (`Semaphore(1)` with `30s` timeout and `5s` failure backoff) so lagging followers on lossy WAN links cannot trigger multi-GiB retry storms.
 
-#### Verified Operational Baseline (`v2.15.1`)
-- **Steady-state RAM per node**: **`~17–18 MiB` RSS** (down from `5.7 GiB` prior to `v2.15.1` + binary-only Raft logs).
-- **8 MiB (`2 × 4 MiB` binary chunks) cross-client write → read**: bit-exact SHA-256 match (`PASS`), where hex-JSON `Action::StageChunk` previously timed out over lossy WAN links.
+#### Verified Operational Baseline (`v2.16.0`)
+- **Steady-state RAM per node**: **`~33–53 MiB` RSS** across an `8.42 GiB` / `1,265`-object 3-node cluster (down from `5.7 GiB` prior to `v2.15.1` + binary-only Raft logs).
+- **8 MiB (`2 × 4 MiB` binary chunks) cross-client write → read**: bit-exact SHA-256 match (`PASS`).
+- **Real-world 1,232-file (`8.42 GiB`) media transfer & read-back verification**: `not identical 0` (`100%` bit-exact).
+- **Directory listing (`v2.15.4` `attr_cache`)**: `ls -l` on `875` entries dropped from `> 16 s` (N+1 `stat` storm) to **`0.511 s` cold / `0.159 s` warm**.
+
+#### P2P Smart Routing — Proximity for Velocity (`v2.16.0`)
+In multi-site clusters combining **local LAN nodes** and **remote datacenter nodes**, clients should never detour reads across a WAN link when an up-to-date local peer sits on the same LAN — and datacenter clients should stay inside datacenter latency.
+- **Automatic RTT election**: At mount time and every `30 s`, `RemotePosixFs` probes `GET /api/v1/meshfs/posix/capabilities` on every configured peer and measures actual RTT alongside `applied_index`.
+- **Anti-stale read safety**: Only peers with `applied_index >= max_applied` are eligible; among them, the **lowest-RTT peer** is selected for all reads (`read`, `stat`, `readdir`, `prefetch`, `read_remote_chunk`). If that peer drops or lags, reads automatically fall back to the next up-to-date peer.
+- **Separated write path**: Mutations (`cas/chunk`, `commit-delta`, `delete`) continue targeting the **Leader / quorum** (RPO = `0`).
+- **Measured live switch**: When a local LAN node came online and caught up, a workstation client automatically switched from the remote datacenter peer (`48.06 ms` RTT) to the local LAN peer (`12.19 ms` RTT — **`4×` lower latency**) with zero restart or manual reconfiguration.
+- **Single portable client config**: Moving a laptop between home LAN, office, and cellular VPN requires zero config edits — pass all peer URLs once via `--remote url1,url2,url3`.
 
 ---
 

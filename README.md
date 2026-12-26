@@ -33,7 +33,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 
 ## Overview
 
-`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Built on the original v2.5.3 demonstrator and now at **v2.11.1 universal multi-storage architecture** (adding Gigabit-pipelined Solo-mode hierarchical `RemotePosixFs` via `meshfs mount-posix`), it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
+`podmesh-meshfs` is the dedicated distributed storage and CAS filesystem engine of the PodMesh and SHAPER PHOENIX ecosystem. Built on the original v2.5.3 demonstrator and now at **v2.16.0 universal multi-storage architecture** (adding Gigabit-pipelined `RemotePosixFs` with pinned TLS 1.3, OpenRaft `cluster_cas_delta`, Phase 2 binary chunk replication, `attr_cache` fast listings, and RTT-based P2P Smart Routing), it operates across heterogeneous storage fabrics including Proxmox VE, TrueNAS, Synology, Windows, and Linux/Podman container hosts.
 
 ### Key Capabilities
 
@@ -82,7 +82,7 @@ sudo apt update && sudo apt install -y podmesh-meshfs
 | `src/merkle.rs` | Cryptographic Merkle tree construction and snapshot verification |
 | `src/fuse.rs` | Experimental flat-file FUSE POSIX filesystem (`fuser` ABI 7.31, Raft-backed) |
 | `src/posix_server.rs` | Hierarchical zero-hex binary POSIX REST API (`/api/v1/meshfs/posix/*`, Solo mode, per-file locking, CAS 4 MiB BLAKE3 commit) |
-| `src/posix_fs.rs` | Native Linux hierarchical FUSE client (`RemotePosixFs`, `meshfs mount-posix`, bounded in-memory client cache) |
+| `src/posix_fs.rs` | Native Linux hierarchical FUSE client (`RemotePosixFs`, `meshfs mount-posix`, bounded RAM cache, `readdir`-populated `attr_cache`, cluster CAS-delta mode, and RTT-based P2P Smart Routing) |
 | `src/cluster.rs` | OpenRaft distributed consensus and peer replication |
 | `src/server.rs` | Axum HTTP REST API server (`:7443`) |
 | `src/control.rs` | Unix Domain Socket (`meshfs.sock`) control plane |

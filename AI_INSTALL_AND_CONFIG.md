@@ -224,19 +224,25 @@ Legacy helper commands:
 
 ---
 
-## 6. Remote Workstation Mounting (`meshfs mount-posix`, Solo Mode) & AI Coding Agent Guardrails
+## 6. Remote Workstation Mounting (`meshfs mount-posix`, Solo & Cluster `v2.16.0`) & AI Coding Agent Guardrails
 
 ### Mode Selection Matrix
 
-| Capability | **Solo `mount-posix`** | **OpenRaft Cluster** (`cluster.json`) | **`meshfs offline pin/sync`** |
+| Capability | **Solo `mount-posix`** | **Cluster `mount-posix` (`cluster_cas_delta`)** | **`meshfs offline pin/sync`** |
 | :--- | :--- | :--- | :--- |
-| Authoritative storage | Single server | Replicated cluster quorum | Local + remote 3-way Merkle |
+| Authoritative storage | Single server | Replicated cluster quorum (`3+` nodes) | Local + remote 3-way Merkle |
 | Network required during work | Yes | Yes | No (after `pin`) |
-| Local persistent data cache | None (bounded in-memory cache) | Client-dependent | Yes (pinned folder on local disk) |
-| Automatic POSIX failover | No (`HTTP 409` on clustered daemon) | Unsupported for `mount-posix` | Not applicable |
-| Best fit | Constrained-SSD Linux workstation | HA multi-node storage / VMs | Disconnected laptops |
+| Local persistent data cache | None (bounded in-memory cache) | None (bounded in-memory cache) | Yes (pinned folder on local disk) |
+| Automatic POSIX failover | N/A | **Yes (`v2.13.0+` multi-remote)** | Not applicable |
+| P2P Smart Routing (RTT locality) | N/A | **Yes (`v2.16.0+`, probes every `30 s`)** | N/A |
+| Fast directory listing (`attr_cache`) | **Yes (`v2.15.4+`, `5 s` TTL)** | **Yes (`v2.15.4+`, `5 s` TTL)** | Local |
+| Best fit | Constrained-SSD Linux workstation | HA multi-node storage / team media | Disconnected laptops |
 
-> **Important**: `meshfs mount-posix` runs in the **foreground** and rejects mutating requests (`HTTP 409 Conflict`) if pointed at a clustered OpenRaft daemon. Always run it under `systemd` (not as a blocking command inside an AI agent shell tool).
+> **Important**: `meshfs mount-posix` runs in the **foreground**. Always run it under `systemd` (not as a blocking command inside an AI agent shell tool).
+>
+> **Cluster P2P Smart Routing (`v2.16.0+`)**: Pass all peer URLs comma-separated (`--remote http://dc-node-1:7463,http://dc-node-2:7463,http://lan-node:7463`). At mount time and every `30 s`, the client probes `GET /api/v1/meshfs/posix/capabilities` on every peer and automatically routes **reads** (`read`, `stat`, `readdir`, `prefetch`) to the **lowest-RTT peer whose `applied_index >= max_applied`**, while **writes** (`cas/chunk`, `commit-delta`, `delete`) target the **Leader / quorum** (RPO = `0`). A roaming laptop picks the local LAN node at home and datacenter peers when remote — with zero config changes.
+>
+> **Large media imports (`v2.15.2+`)**: Set `MESHFS_SENTINEL_MAX_DAILY_GB=<N>` on server instances when importing more than the default `5 GiB / 24 h` budget. Sentinel validates media magic headers strictly at `offset == 0`.
 
 ```bash
 # 1. Server (explicitly provision volume + strong 0600 admin token)
