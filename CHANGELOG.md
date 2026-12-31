@@ -2,6 +2,13 @@
 
 All notable changes to `podmesh-meshfs` are documented in this file.
 
+## [2.17.1] — 2026-12-31
+
+### Fixed (Multi-Client Close-to-Open Read Cache Coherence + Opus 5.6 Residual #1)
+- **Close-to-open `read_cache` invalidation (`src/posix_fs.rs`)**: Tracked last observed remote `(digest, size, mtime)` per file path (`cached_file_ver` + `observe_remote_stat()`) and refreshed `remote_stat()` on `open()`, automatically invalidating stale userspace `read_cache` blocks whenever another workstation modifies a shared file.
+- **Evict clean `ClusterFileState` on last writer `release()` & guard `rename()` cross-check (`src/posix_fs.rs`)**: Closes Opus 5.6 residual #1 (false `ESTALE` on `rename()` after another mount updated a previously-written clean file, plus stale base state in `open()`).
+- **Tests**: Added `remote_ver_changed_detects_digest_size_and_mtime_updates` unit test.
+
 ## [2.17.0] — 2026-12-26
 
 ### Fixed (`GPT-6.3 Astra` Counter-Review Remediation)

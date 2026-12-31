@@ -177,6 +177,8 @@ pub struct RemotePosixFs {
     cluster_files: HashMap<u64, ClusterFileState>,
     /// Short-lived bounded metadata cache populated by `readdir` to eliminate N+1 `stat` storms.
     attr_cache: HashMap<String, (Instant, RemoteStat)>,
+    /// Last observed remote `(digest, size, mtime)` per file path for close-to-open `read_cache` coherence.
+    cached_file_ver: HashMap<String, (String, u64, u64)>,
 }
 
 impl RemotePosixFs {
@@ -197,6 +199,38 @@ impl RemotePosixFs {
         self.ino_to_path.insert(ino, rel_path.to_string());
         self.path_to_ino.insert(rel_path.to_string(), ino);
         ino
+    }
+
+    fn observe_remote_stat(&mut self, rel_path: &str, st: &RemoteStat) {
+        if !st.exists {
+            self.invalidate_cache_for(rel_path);
+            self.cached_file_ver.remove(rel_path);
+            return;
+        }
+        if st.kind != "file" {
+            return;
+        }
+        let next_ver = (st.digest.clone(), st.size, st.mtime);
+        let changed = self
+            .cached_file_ver
+            .get(rel_path)
+            .is_some_and(|prev| remote_ver_changed(prev, &next_ver));
+        if changed {
+            self.invalidate_cache_for(rel_path);
+        }
+        if self.cached_file_ver.len() >= ATTR_CACHE_MAX_ENTRIES
+            && !self.cached_file_ver.contains_key(rel_path)
+        {
+            self.cached_file_ver.clear();
+        }
+        if !changed && next_ver.0.is_empty() {
+            if let Some(prev) = self.cached_file_ver.get(rel_path) {
+                if !prev.0.is_empty() {
+                    return;
+                }
+            }
+        }
+        self.cached_file_ver.insert(rel_path.to_string(), next_ver);
     }
 
     fn invalidate_cache_for(&mut self, rel_path: &str) {
@@ -997,6 +1031,7 @@ impl Filesystem for RemotePosixFs {
         let res = match cached {
             Some(st) => Ok(st),
             None => self.remote_stat(&rel).map(|st| {
+                self.observe_remote_stat(&rel, &st);
                 if st.exists {
                     self.attr_cache_put(&rel, st.clone());
                 }
@@ -1036,6 +1071,7 @@ impl Filesystem for RemotePosixFs {
         let res = match cached {
             Some(st) => Ok(st),
             None => self.remote_stat(&rel).map(|st| {
+                self.observe_remote_stat(&rel, &st);
                 if st.exists {
                     self.attr_cache_put(&rel, st.clone());
                 }
@@ -1220,34 +1256,39 @@ impl Filesystem for RemotePosixFs {
     }
 
     fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        if self.ino_to_path.contains_key(&ino) {
+        if let Some(rel) = self.ino_to_path.get(&ino).cloned() {
             let acc = flags & libc::O_ACCMODE;
             let is_writer = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+            let fresh_stat = self.remote_stat(&rel).ok();
+            if let Some(ref st) = fresh_stat {
+                self.observe_remote_stat(&rel, st);
+                if st.exists {
+                    self.attr_cache_put(&rel, st.clone());
+                }
+            }
             if is_writer {
                 *self.open_writers.entry(ino).or_insert(0) += 1;
                 if self.cluster_mode {
-                    if let Some(rel) = self.ino_to_path.get(&ino).cloned() {
-                        if let Ok(st) = self.remote_stat(&rel) {
-                            let trunc = (flags & libc::O_TRUNC) != 0;
-                            self.cluster_files.entry(ino).or_insert_with(|| ClusterFileState {
-                                rel_path: rel.clone(),
-                                base_digest: st.digest,
-                                size: if trunc { 0 } else { st.size },
-                                base_size: st.size,
-                                surviving_base_size: if trunc { 0 } else { st.size },
-                                dirty_chunks: BTreeMap::new(),
-                                dirty: trunc,
-                            });
-                            if trunc {
-                                if let Some(cf) = self.cluster_files.get_mut(&ino) {
-                                    cf.size = 0;
-                                    cf.surviving_base_size = 0;
-                                    cf.dirty_chunks.clear();
-                                    cf.dirty = true;
-                                }
-                                self.dirty_inos.insert(ino);
-                                self.invalidate_cache_for(&rel);
+                    if let Some(st) = fresh_stat {
+                        let trunc = (flags & libc::O_TRUNC) != 0;
+                        self.cluster_files.entry(ino).or_insert_with(|| ClusterFileState {
+                            rel_path: rel.clone(),
+                            base_digest: st.digest,
+                            size: if trunc { 0 } else { st.size },
+                            base_size: st.size,
+                            surviving_base_size: if trunc { 0 } else { st.size },
+                            dirty_chunks: BTreeMap::new(),
+                            dirty: trunc,
+                        });
+                        if trunc {
+                            if let Some(cf) = self.cluster_files.get_mut(&ino) {
+                                cf.size = 0;
+                                cf.surviving_base_size = 0;
+                                cf.dirty_chunks.clear();
+                                cf.dirty = true;
                             }
+                            self.dirty_inos.insert(ino);
+                            self.invalidate_cache_for(&rel);
                         }
                     }
                 }
@@ -1782,10 +1823,18 @@ impl Filesystem for RemotePosixFs {
         }
         if last_writer && self.dirty_inos.contains(&ino) {
             match self.fsync_file(ino) {
-                Ok(()) => reply.ok(),
+                Ok(()) => {
+                    if self.cluster_files.get(&ino).is_some_and(|cf| !cf.dirty) {
+                        self.cluster_files.remove(&ino);
+                    }
+                    reply.ok();
+                }
                 Err(e) => reply.error(e),
             }
         } else {
+            if last_writer && self.cluster_files.get(&ino).is_some_and(|cf| !cf.dirty) {
+                self.cluster_files.remove(&ino);
+            }
             reply.ok();
         }
     }
@@ -1863,15 +1912,18 @@ impl Filesystem for RemotePosixFs {
             // so `rename()` never copies stale/empty metadata from a lagging follower over `dst`.
             let mut local_committed_digest: Option<String> = None;
             if let Some(&ino) = self.path_to_ino.get(&from) {
+                let was_dirty = self.cluster_files.get(&ino).is_some_and(|cf| cf.dirty);
                 if let Err(e) = self.cluster_commit_file(ino) {
                     reply.error(e);
                     return;
                 }
-                local_committed_digest = self
-                    .cluster_files
-                    .get(&ino)
-                    .map(|cf| cf.base_digest.clone())
-                    .filter(|d| !d.is_empty());
+                if was_dirty {
+                    local_committed_digest = self
+                        .cluster_files
+                        .get(&ino)
+                        .map(|cf| cf.base_digest.clone())
+                        .filter(|d| !d.is_empty());
+                }
             }
             let st = match self.remote_stat_linearizable(&from) {
                 Ok(s) if s.exists => s,
@@ -2121,6 +2173,7 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         next_fh: 1,
         cluster_files: HashMap::new(),
         attr_cache: HashMap::new(),
+        cached_file_ver: HashMap::new(),
     };
 
     // Fail closed if the remote volume is unreachable before mounting.
@@ -2144,6 +2197,14 @@ pub fn mount_posix(opts: PosixMountOptions, mountpoint: &Path) -> io::Result<()>
         mount_opts.push(MountOption::AllowOther);
     }
     fuser::mount2(fs, mountpoint, &mount_opts)
+}
+
+fn remote_ver_changed(prev: &(String, u64, u64), next: &(String, u64, u64)) -> bool {
+    if !prev.0.is_empty() && !next.0.is_empty() {
+        prev.0 != next.0
+    } else {
+        prev.1 != next.1 || prev.2 != next.2
+    }
 }
 
 fn apply_cluster_truncate(cf: &mut ClusterFileState, new_size: u64) {
@@ -2219,5 +2280,18 @@ mod tests {
         ];
         assert_eq!(select_best_peer_idx(&legacy), Some(1));
         assert_eq!(select_best_peer_idx(&[]), None);
+    }
+
+    #[test]
+    fn remote_ver_changed_detects_digest_size_and_mtime_updates() {
+        let v1 = ("blake3:aaa".to_string(), 100, 1000);
+        let v1_same = ("blake3:aaa".to_string(), 100, 1000);
+        let v2_digest = ("blake3:bbb".to_string(), 100, 1000);
+        let v2_size = (String::new(), 105, 1000);
+        let v2_mtime = (String::new(), 100, 1005);
+        assert!(!remote_ver_changed(&v1, &v1_same));
+        assert!(remote_ver_changed(&v1, &v2_digest));
+        assert!(remote_ver_changed(&v1, &v2_size));
+        assert!(remote_ver_changed(&v1, &v2_mtime));
     }
 }
